@@ -33,12 +33,18 @@
 #include "gallium/drivers/r600/r600_opcodes.h"
 #include "gallium/drivers/r600/r600d_common.h"
 #include "util/macros.h"
+#include "util/u_debug.h"
 #include "util/u_math.h"
 
 #include <assert.h>
+#include <dlfcn.h>
+#include <inttypes.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <unistd.h>
 
 static uint32_t const terakan_meta_position_from_index_vs_r8xx[] = {
    /* Control flow. */
@@ -515,10 +521,88 @@ terakan_meta_begin_index_immediate_32(struct terakan_gfx_command_writer * const 
                                         &command_writer->hw_state_draw.vgt_index_offset, 0);
 }
 
+/* Env-var-gated instrumentation for the multi-instance meta rect-draw hang.
+ *
+ * `TERAKAN_DEBUG_META_RECT` = output file path. Empty/unset disables. Each
+ * entry captures:
+ *   - monotonic seq (atomic, so parallel submits don't interleave garbled)
+ *   - caller's instance_count and rect
+ *   - cb_color[0] descriptor fields (base/pitch/slice/view/info/attrib/dim)
+ *     plus the attached BO pointer, so VIEW's SLICE_START/MAX can be decoded
+ *     against INFO's format
+ *   - direct caller resolved via dladdr() to (shared-object path, byte
+ *     offset within that object). The runtime VA from __builtin_return_address
+ *     is useless after an ASLR relocation, so we subtract the library load
+ *     base at log time — the recorded offset feeds directly into
+ *     `addr2line -e <path> <offset>` after a reboot
+ *
+ * fflush+fsync+fclose per entry — a ring stall right after this call still
+ * leaves the record on disk.
+ */
+static void
+terakan_meta_debug_log_rect_draw(
+   struct terakan_gfx_command_writer const * const command_writer,
+   VkRect2D const * const rect, uint32_t const instance_count,
+   void const * const caller)
+{
+   char const * const path = debug_get_option("TERAKAN_DEBUG_META_RECT", NULL);
+   if (path == NULL || path[0] == '\0') {
+      return;
+   }
+
+   static _Atomic uint64_t next_seq = 0;
+   uint64_t const seq = atomic_fetch_add(&next_seq, 1);
+
+   FILE * const f = fopen(path, "a");
+   if (f == NULL) {
+      return;
+   }
+
+   struct terakan_color_descriptor const * const cb0 =
+      &command_writer->hw_state_draw.cb_color.color[0];
+   struct terakan_bo const * const cb0_bo = command_writer->hw_state_draw.cb_color.bo[0];
+   uint16_t const cb_ever = command_writer->hw_state_draw.cb_color.ever_written;
+   uint16_t const cb_mod = command_writer->hw_state_draw.cb_color.modified;
+
+   /* Resolve the caller return address to (library path, file-relative offset)
+    * so the log survives an ASLR rebase on the next boot.
+    */
+   Dl_info dli = {0};
+   char const * caller_file = "?";
+   uintptr_t caller_offset = (uintptr_t)caller;
+   if (dladdr(caller, &dli) != 0 && dli.dli_fname != NULL) {
+      caller_file = dli.dli_fname;
+      caller_offset = (uintptr_t)caller - (uintptr_t)dli.dli_fbase;
+   }
+
+   fprintf(f,
+           "=== rect_draw seq=%" PRIu64 " instance_count=%" PRIu32
+           " rect=(%" PRId32 ",%" PRId32 ")+(%" PRIu32 "x%" PRIu32 ")"
+           " caller_va=%p caller=%s+0x%" PRIxPTR " ===\n"
+           "  cb_color ever_written=0x%04" PRIX16 " modified=0x%04" PRIX16 "\n"
+           "  cb0 bo=%p base=0x%08" PRIX32 " pitch=0x%08" PRIX32
+           " slice=0x%08" PRIX32 "\n"
+           "  cb0 view=0x%08" PRIX32 " info=0x%08" PRIX32
+           " attrib=0x%08" PRIX32 " dim=0x%08" PRIX32 "\n",
+           seq, instance_count,
+           rect->offset.x, rect->offset.y, rect->extent.width, rect->extent.height,
+           caller, caller_file, caller_offset,
+           cb_ever, cb_mod,
+           (void const *)cb0_bo, cb0->base, cb0->pitch, cb0->slice,
+           cb0->view, cb0->info, cb0->attrib, cb0->dim);
+
+   fflush(f);
+   fsync(fileno(f));
+   fclose(f);
+}
+
 void
 terakan_meta_emit_rect_3_vertices_draw(struct terakan_gfx_command_writer * const command_writer,
                                        VkRect2D const * const rect, uint32_t const instance_count)
 {
+   terakan_meta_debug_log_rect_draw(command_writer, rect, instance_count,
+                                    __builtin_return_address(0));
+
    terakan_before_hw_draw(command_writer);
 
    uint32_t * packet;

@@ -143,9 +143,58 @@ terakan_shader_impl_compile(terakan_shader_impl * const shader, terakan_device *
       return vk_errorf(device, VK_ERROR_UNKNOWN, "Failed to build the shader bytecode");
    }
 
+   /* TERAKAN_DEBUG_DUMP_SHADER_ASM: dump the built bytecode disassembly to stderr for shaders
+    * whose nir->info.name contains the env var's value (or when the value is "all"). Catches
+    * every shader at build time, before `r600_bytecode_clear` below drops the bc arrays. The
+    * disassembly prints CF_MEM_RAT clauses as `RAT<id> STORE_TYPED ...`, which is what we need
+    * to confirm that `nir_store_ssbo(binding=1)` lowered to the expected `RAT 1 STORE_TYPED`
+    * in the multiview-indirect patcher. Hang-probe captures stderr via `2>&1 | tee`.
+    */
+   {
+      char const * const dump_asm_env = std::getenv("TERAKAN_DEBUG_DUMP_SHADER_ASM");
+      if (dump_asm_env != nullptr && dump_asm_env[0] != '\0') {
+         char const * const shader_name =
+            (nir->info.name != nullptr) ? nir->info.name : "";
+         bool const dump_all = std::strcmp(dump_asm_env, "all") == 0;
+         bool const name_matches =
+            dump_all ||
+            (shader_name[0] != '\0' && std::strstr(shader_name, dump_asm_env) != nullptr);
+         if (name_matches) {
+            std::fprintf(stderr,
+                         "=== TERAKAN SHADER DISASM: name=\"%s\" stage=%u ndw=%u ngpr=%u ===\n",
+                         shader_name, (unsigned)nir->info.stage, shader->shader.bc.ndw,
+                         shader->shader.bc.ngpr);
+            r600_bytecode_disasm(&shader->shader.bc);
+            std::fprintf(stderr, "=== END TERAKAN SHADER DISASM: \"%s\" ===\n", shader_name);
+            std::fflush(stderr);
+         }
+      }
+   }
+
    /* Fill shader registers and other info. */
 
-   shader->static_state.sq_pgm_resources[0] = S_028844_NUM_GPRS(shader->shader.bc.ngpr) |
+   /* TERAKAN_DEBUG_FORCE_VS_NGPR: diagnostic probe. The multiview DRAW_INDIRECT
+    * path at viewMask=0xF (popcount=4) produces zero fragments on all 4 layers;
+    * a `ib-regdiff.py` seq=0 comparison vs the passing direct-cmdDraw sibling
+    * (`multiview.instanced.no_queries.15`) shows SET_CONTEXT state 158/159
+    * byte-identical, with the only diff being NUM_GPRS in SQ_PGM_RESOURCES_VS
+    * (fail=3, pass=5). Under-allocated GPRs on highly-parallel instance-replicated
+    * waves could let one wave step on another's registers. This env override
+    * forces the VS NGPR up to isolate whether the differing GPR count is the
+    * cause or a benign compiler-register-pressure artifact. Only applies to
+    * VS stage. Zero cost when unset. */
+   unsigned ngpr = shader->shader.bc.ngpr;
+   if (nir->info.stage == MESA_SHADER_VERTEX) {
+      char const * const force_ngpr_env = getenv("TERAKAN_DEBUG_FORCE_VS_NGPR");
+      if (force_ngpr_env != nullptr) {
+         unsigned const forced = (unsigned)atoi(force_ngpr_env);
+         if (forced > ngpr) {
+            fprintf(stderr, "TERAKAN_PROBE[sfn]: forcing VS NGPR %u -> %u\n", ngpr, forced);
+            ngpr = forced;
+         }
+      }
+   }
+   shader->static_state.sq_pgm_resources[0] = S_028844_NUM_GPRS(ngpr) |
                                               S_028844_STACK_SIZE(shader->shader.bc.nstack) |
                                               S_028844_DX10_CLAMP(1);
    /* Hard-coded ROUND_NEAREST_EVEN for both single- and double-precision. Per-shader rounding
@@ -193,6 +242,15 @@ terakan_shader_impl_compile(terakan_shader_impl * const shader, terakan_device *
          S_02881C_VS_OUT_MISC_VEC_ENA(shader->shader.vs_out_misc_write) |
          S_02881C_VS_OUT_CCDIST0_VEC_ENA((clip_cull_distances_enabled & 0b00001111) != 0) |
          S_02881C_VS_OUT_CCDIST1_VEC_ENA((clip_cull_distances_enabled & 0b11110000) != 0);
+      /* TERAKAN_INSTR: final VS register build. Pair this with the other two probes to see
+       * whether the LAYER bits survive from SFN-local state into the static_state the command
+       * writer actually emits. */
+      std::fprintf(stderr,
+                   "TERAKAN_INSTR[sfn_cpp]: VS pa_cl_vs_out_cntl=0x%08x "
+                   "(vs_out_layer=%u vs_out_misc_write=%u vs_out_viewport=%u vs_out_point_size=%u)\n",
+                   shader->static_state.stage.vs.pa_cl_vs_out_cntl,
+                   shader->shader.vs_out_layer, shader->shader.vs_out_misc_write,
+                   shader->shader.vs_out_viewport, shader->shader.vs_out_point_size);
    } break;
 
    case MESA_SHADER_FRAGMENT: {
@@ -383,7 +441,8 @@ terakan_shader_impl_compile(terakan_shader_impl * const shader, terakan_device *
       }
       return vk_error(device, result);
    }
-   shader->static_state.program_va_shr8 = 0;
+   shader->static_state.program_va_shr8 =
+      (uint32_t)(shader->static_state.program_bo->va >> 8);
    {
       void * const program_bo_mapping = terakan_bo_map(shader->static_state.program_bo);
       if (program_bo_mapping == nullptr) {
@@ -395,7 +454,7 @@ terakan_shader_impl_compile(terakan_shader_impl * const shader, terakan_device *
          return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
       util_memcpy_cpu_to_le32(program_bo_mapping, shader->shader.bc.bytecode, program_size_bytes);
-      terakan_bo_unmap(device->meta_shaders_bo);
+      terakan_bo_unmap(shader->static_state.program_bo);
    }
 
    /* Don't need the bytecode structure after writing the binary. */

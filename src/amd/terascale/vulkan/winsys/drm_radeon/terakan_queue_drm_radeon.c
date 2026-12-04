@@ -33,13 +33,137 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <inttypes.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include <xf86drm.h>
 #include <radeon_drm.h>
+
+/* --- IB dump instrumentation ---------------------------------------------
+ *
+ * Gated on `TERAKAN_DEBUG_DUMP_IB` (env var is the output file path; empty/unset
+ * disables). Dumps each IB BEFORE it hits `drmCommandWriteRead`, fsync'd per
+ * submission so a ring hang doesn't swallow the last dump. Each PKT3/PKT0
+ * header is decoded inline so the file is grep'able without a separate tool
+ * (search for `PFP_SYNC_ME`, `DRAW_INDEX_INDIRECT`, etc.).
+ */
+
+static char const *
+terakan_queue_drm_radeon_pkt3_opcode_name(uint32_t const opcode)
+{
+   switch (opcode) {
+   case 0x10: return "NOP";
+   case 0x11: return "SET_BASE";
+   case 0x12: return "CLEAR_STATE";
+   case 0x14: return "DEALLOC_STATE";
+   case 0x15: return "DISPATCH_DIRECT";
+   case 0x16: return "DISPATCH_INDIRECT";
+   case 0x17: return "INDIRECT_BUFFER_END";
+   case 0x24: return "DRAW_INDIRECT";
+   case 0x25: return "DRAW_INDEX_INDIRECT";
+   case 0x26: return "INDEX_BASE";
+   case 0x27: return "DRAW_INDEX_2";
+   case 0x28: return "CONTEXT_CONTROL";
+   case 0x29: return "DRAW_INDEX_OFFSET";
+   case 0x2A: return "INDEX_TYPE";
+   case 0x2B: return "DRAW_INDEX";
+   case 0x2D: return "DRAW_INDEX_AUTO";
+   case 0x2E: return "DRAW_INDEX_IMMD";
+   case 0x2F: return "NUM_INSTANCES";
+   case 0x32: return "INDIRECT_BUFFER";
+   case 0x3C: return "WAIT_REG_MEM";
+   case 0x3D: return "MEM_WRITE";
+   case 0x41: return "CP_DMA";
+   case 0x42: return "PFP_SYNC_ME";
+   case 0x43: return "SURFACE_SYNC";
+   case 0x45: return "COND_WRITE";
+   case 0x46: return "EVENT_WRITE";
+   case 0x47: return "EVENT_WRITE_EOP";
+   case 0x48: return "EVENT_WRITE_EOS";
+   case 0x68: return "SET_CONFIG_REG";
+   case 0x69: return "SET_CONTEXT_REG";
+   case 0x6A: return "SET_ALU_CONST";
+   case 0x6B: return "SET_BOOL_CONST";
+   case 0x6C: return "SET_LOOP_CONST";
+   case 0x6D: return "SET_RESOURCE";
+   case 0x6E: return "SET_SAMPLER";
+   case 0x6F: return "SET_CTL_CONST";
+   case 0x73: return "SURFACE_BASE_UPDATE";
+   case 0x75: return "SET_APPEND_CNT";
+   default:   return "?";
+   }
+}
+
+static void
+terakan_queue_drm_radeon_dump_ib(uint32_t const ring, uint32_t const bo_reference_count,
+                                 void const * const bo_references,
+                                 uint32_t const indirect_buffer_size_dwords,
+                                 uint32_t const * const indirect_buffer)
+{
+   char const * const path = debug_get_option("TERAKAN_DEBUG_DUMP_IB", NULL);
+   if (path == NULL || path[0] == '\0') {
+      return;
+   }
+
+   static _Atomic uint64_t next_seq = 0;
+   uint64_t const seq = atomic_fetch_add(&next_seq, 1);
+
+   FILE * const f = fopen(path, "a");
+   if (f == NULL) {
+      return;
+   }
+
+   fprintf(f, "=== IB seq=%" PRIu64 " ring=%u size_dw=%u bo_count=%u ===\n",
+           seq, ring, indirect_buffer_size_dwords, bo_reference_count);
+
+   struct drm_radeon_cs_reloc const * const relocs =
+      (struct drm_radeon_cs_reloc const *)bo_references;
+   for (uint32_t i = 0; i < bo_reference_count; ++i) {
+      fprintf(f, "  bo[%4u] handle=%u read_dom=0x%x write_dom=0x%x flags=0x%x\n",
+              i, relocs[i].handle, relocs[i].read_domains,
+              relocs[i].write_domain, relocs[i].flags);
+   }
+
+   uint32_t payload_remaining = 0;
+   for (uint32_t i = 0; i < indirect_buffer_size_dwords; ++i) {
+      uint32_t const dw = indirect_buffer[i];
+      if (payload_remaining == 0) {
+         uint32_t const type  = (dw >> 30) & 0x3u;
+         uint32_t const count = (dw >> 16) & 0x3FFFu;
+         if (type == 3) {
+            uint32_t const opcode    = (dw >> 8) & 0xFFu;
+            uint32_t const predicate = dw & 0x3u;
+            fprintf(f, "  [%4u] 0x%08" PRIX32 "  PKT3 op=0x%02" PRIX32 " %s dwords=%" PRIu32
+                       " pred=%" PRIu32 "\n",
+                    i, dw, opcode,
+                    terakan_queue_drm_radeon_pkt3_opcode_name(opcode),
+                    count + 1u, predicate);
+            payload_remaining = count + 1u;
+         } else if (type == 0) {
+            uint32_t const reg_base = (dw & 0xFFFFu) << 2;
+            fprintf(f, "  [%4u] 0x%08" PRIX32 "  PKT0 reg_base=0x%04" PRIX32 " dwords=%" PRIu32 "\n",
+                    i, dw, reg_base, count + 1u);
+            payload_remaining = count + 1u;
+         } else if (type == 2) {
+            fprintf(f, "  [%4u] 0x%08" PRIX32 "  PKT2 (filler)\n", i, dw);
+         } else {
+            fprintf(f, "  [%4u] 0x%08" PRIX32 "  PKT? type=%" PRIu32 "\n", i, dw, type);
+         }
+      } else {
+         fprintf(f, "  [%4u] 0x%08" PRIX32 "\n", i, dw);
+         --payload_remaining;
+      }
+   }
+
+   fflush(f);
+   fsync(fileno(f));
+   fclose(f);
+}
 
 static void
 terakan_queue_drm_radeon_create_bo_reference(void * const bo_reference_ptr,
@@ -175,6 +299,18 @@ terakan_queue_drm_radeon_submit(
       .chunks = (__u64)(void const *)chunks,
    };
 
+   terakan_queue_drm_radeon_dump_ib(submission_context->ring, bo_reference_count, bo_references,
+                                    indirect_buffer_size_dwords, indirect_buffer);
+
+   /* Preview mode: let the IB be dumped above, but never hand it to the kernel.
+    * Caller gets VK_SUCCESS; downstream fence waits will time out via the
+    * kernel's 30s DRM_RADEON_GEM_WAIT_IDLE and surface as normal test failures
+    * rather than a GPU stall. Used by ib-record.py --preview to compare an
+    * upcoming submission against the ledger before risking the real run. */
+   if (debug_get_bool_option("TERAKAN_DEBUG_DRY_RUN_CS", false)) {
+      return VK_SUCCESS;
+   }
+
    int const cs_result = drmCommandWriteRead(device->render_node_fd, DRM_RADEON_CS, &cs_arguments,
                                              sizeof(cs_arguments));
 
@@ -284,6 +420,26 @@ terakan_queue_completion_submission_drm_radeon_alloc_and_init_winsys(
    return VK_SUCCESS;
 }
 
+static bool
+terakan_queue_drm_radeon_debug_wait_bo_idle(
+   struct terakan_queue_submission_context * const submission_context_base,
+   struct terakan_bo const * const bo_base)
+{
+   struct terakan_queue_submission_context_drm_radeon const * const submission_context =
+      container_of(submission_context_base,
+                   struct terakan_queue_submission_context_drm_radeon const, base);
+   struct terakan_device_drm_radeon const * const device = submission_context->device;
+   struct terakan_bo_drm_radeon const * const bo =
+      container_of(bo_base, struct terakan_bo_drm_radeon const, base);
+
+   struct drm_radeon_gem_wait_idle gem_wait_idle_arguments = {
+      .handle = bo->handle,
+   };
+   /* 30-second kernel timeout — returns -EBUSY on hang so the probe cannot deadlock. */
+   return drmCommandWrite(device->render_node_fd, DRM_RADEON_GEM_WAIT_IDLE,
+                          &gem_wait_idle_arguments, sizeof(gem_wait_idle_arguments)) == 0;
+}
+
 struct terakan_queue_winsys_fn const terakan_queue_drm_radeon_fn = {
    .create_bo_reference = terakan_queue_drm_radeon_create_bo_reference,
    .update_bo_reference = terakan_queue_drm_radeon_update_bo_reference,
@@ -296,4 +452,5 @@ struct terakan_queue_winsys_fn const terakan_queue_drm_radeon_fn = {
       terakan_queue_completion_submission_drm_radeon_finish_winsys_and_free,
    .completion_submission_alloc_and_init_winsys =
       terakan_queue_completion_submission_drm_radeon_alloc_and_init_winsys,
+   .debug_wait_bo_idle = terakan_queue_drm_radeon_debug_wait_bo_idle,
 };

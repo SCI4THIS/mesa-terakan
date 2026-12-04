@@ -118,7 +118,11 @@ terakan_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice const physicalDevice
    VkFormatFeatureFlags2 buffer_features = 0;
 
    struct terakan_format_info format_info;
-   if (terakan_format_info_get(format, &format_info)) {
+   /* Multi-planar formats are usable only via VK_KHR_sampler_ycbcr_conversion, which terakan does
+    * not support (samplerYcbcrConversion = VK_FALSE). Per Vulkan 1.3 §48.3, such formats must
+    * report zero features until that feature is advertised.
+    */
+   if (terakan_format_info_get(format, &format_info) && vk_format_get_plane_count(format) == 1) {
       /* Image features for the intersection of the aspects - gather hardware features for it. */
 
       uint64_t image_formats_used = 0b0;
@@ -265,7 +269,8 @@ terakan_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice const physicalDevice
        */
 
       if (util_bitcount(terakan_format_aspect_map_aspect_masks[format_info.aspect_map]) &&
-          !vk_format_is_depth_or_stencil(format) && !vk_format_is_block_compressed(format)) {
+          !vk_format_is_depth_or_stencil(format) && !vk_format_is_block_compressed(format) &&
+          vk_format_get_plane_count(format) == 1) {
          /* If there's only one aspect, its format inherently must match the whole format.
           * Assuming that makes it possible to skip terakan_format_info for buffers and just use the
           * application-provided format directly without decomposing it into aspects to get the
@@ -360,6 +365,35 @@ terakan_GetPhysicalDeviceImageFormatProperties2(
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
    if (!features) {
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   }
+
+   VkFormatFeatureFlags2 required_features = 0;
+   if (pImageFormatInfo->usage & VK_IMAGE_USAGE_SAMPLED_BIT) {
+      required_features |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT;
+   }
+   if (pImageFormatInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT) {
+      required_features |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT;
+   }
+   if (pImageFormatInfo->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) {
+      required_features |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT;
+   }
+   if (pImageFormatInfo->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+      required_features |= VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT;
+   }
+   if (pImageFormatInfo->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) {
+      required_features |= VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT;
+   }
+   if (pImageFormatInfo->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) {
+      required_features |= VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
+   }
+   if ((features & required_features) != required_features) {
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   }
+   /* INPUT_ATTACHMENT requires COLOR_ATTACHMENT or DEPTH_STENCIL_ATTACHMENT depending on aspect. */
+   if ((pImageFormatInfo->usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) &&
+       !(features & (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
+                     VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT))) {
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
 

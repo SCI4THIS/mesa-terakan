@@ -35,16 +35,135 @@
 
 #include "radeon_drm_cs.h"
 
+#include "util/u_debug.h"
 #include "util/u_memory.h"
 #include "util/os_time.h"
 
+#include <inttypes.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <unistd.h>
 #include <xf86drm.h>
 
 
 #define RELOC_DWORDS (sizeof(struct drm_radeon_cs_reloc) / sizeof(uint32_t))
+
+/* Env-gated IB dumper. Output format matches terakan's
+ * terakan_queue_drm_radeon_dump_ib() so ib-regdiff.py can parse both without
+ * modification. Gated on R600_DUMP_IB_PATH (file path; empty/unset disables).
+ * Fired on each submit before drmCommandWriteRead, fsync'd so a hang doesn't
+ * swallow the last dump.
+ */
+static const char *radeon_drm_cs_pkt3_opcode_name(uint32_t opcode)
+{
+   switch (opcode) {
+   case 0x10: return "NOP";
+   case 0x11: return "SET_BASE";
+   case 0x12: return "CLEAR_STATE";
+   case 0x14: return "DEALLOC_STATE";
+   case 0x15: return "DISPATCH_DIRECT";
+   case 0x16: return "DISPATCH_INDIRECT";
+   case 0x17: return "INDIRECT_BUFFER_END";
+   case 0x24: return "DRAW_INDIRECT";
+   case 0x25: return "DRAW_INDEX_INDIRECT";
+   case 0x26: return "INDEX_BASE";
+   case 0x27: return "DRAW_INDEX_2";
+   case 0x28: return "CONTEXT_CONTROL";
+   case 0x29: return "DRAW_INDEX_OFFSET";
+   case 0x2A: return "INDEX_TYPE";
+   case 0x2B: return "DRAW_INDEX";
+   case 0x2D: return "DRAW_INDEX_AUTO";
+   case 0x2E: return "DRAW_INDEX_IMMD";
+   case 0x2F: return "NUM_INSTANCES";
+   case 0x32: return "INDIRECT_BUFFER";
+   case 0x3C: return "WAIT_REG_MEM";
+   case 0x3D: return "MEM_WRITE";
+   case 0x41: return "CP_DMA";
+   case 0x42: return "PFP_SYNC_ME";
+   case 0x43: return "SURFACE_SYNC";
+   case 0x45: return "COND_WRITE";
+   case 0x46: return "EVENT_WRITE";
+   case 0x47: return "EVENT_WRITE_EOP";
+   case 0x48: return "EVENT_WRITE_EOS";
+   case 0x68: return "SET_CONFIG_REG";
+   case 0x69: return "SET_CONTEXT_REG";
+   case 0x6A: return "SET_ALU_CONST";
+   case 0x6B: return "SET_BOOL_CONST";
+   case 0x6C: return "SET_LOOP_CONST";
+   case 0x6D: return "SET_RESOURCE";
+   case 0x6E: return "SET_SAMPLER";
+   case 0x6F: return "SET_CTL_CONST";
+   case 0x73: return "SURFACE_BASE_UPDATE";
+   case 0x75: return "SET_APPEND_CNT";
+   default:   return "?";
+   }
+}
+
+static void radeon_drm_cs_dump_ib(uint32_t ring,
+                                  uint32_t num_relocs,
+                                  const struct drm_radeon_cs_reloc *relocs,
+                                  uint32_t size_dw,
+                                  const uint32_t *ib)
+{
+   const char *path = debug_get_option("R600_DUMP_IB_PATH", NULL);
+   if (path == NULL || path[0] == '\0')
+      return;
+
+   static _Atomic uint64_t next_seq = 0;
+   uint64_t seq = atomic_fetch_add(&next_seq, 1);
+
+   FILE *f = fopen(path, "a");
+   if (f == NULL)
+      return;
+
+   fprintf(f, "=== IB seq=%" PRIu64 " ring=%u size_dw=%u bo_count=%u ===\n",
+           seq, ring, size_dw, num_relocs);
+
+   for (uint32_t i = 0; i < num_relocs; ++i) {
+      fprintf(f, "  bo[%4u] handle=%u read_dom=0x%x write_dom=0x%x flags=0x%x\n",
+              i, relocs[i].handle, relocs[i].read_domains,
+              relocs[i].write_domain, relocs[i].flags);
+   }
+
+   uint32_t payload_remaining = 0;
+   for (uint32_t i = 0; i < size_dw; ++i) {
+      uint32_t dw = ib[i];
+      if (payload_remaining == 0) {
+         uint32_t type  = (dw >> 30) & 0x3u;
+         uint32_t count = (dw >> 16) & 0x3FFFu;
+         if (type == 3) {
+            uint32_t opcode    = (dw >> 8) & 0xFFu;
+            uint32_t predicate = dw & 0x3u;
+            fprintf(f, "  [%4u] 0x%08" PRIX32 "  PKT3 op=0x%02" PRIX32
+                       " %s dwords=%" PRIu32 " pred=%" PRIu32 "\n",
+                    i, dw, opcode,
+                    radeon_drm_cs_pkt3_opcode_name(opcode),
+                    count + 1u, predicate);
+            payload_remaining = count + 1u;
+         } else if (type == 0) {
+            uint32_t reg_base = (dw & 0xFFFFu) << 2;
+            fprintf(f, "  [%4u] 0x%08" PRIX32 "  PKT0 reg_base=0x%04" PRIX32
+                       " dwords=%" PRIu32 "\n",
+                    i, dw, reg_base, count + 1u);
+            payload_remaining = count + 1u;
+         } else if (type == 2) {
+            fprintf(f, "  [%4u] 0x%08" PRIX32 "  PKT2 (filler)\n", i, dw);
+         } else {
+            fprintf(f, "  [%4u] 0x%08" PRIX32 "  PKT? type=%" PRIu32 "\n",
+                    i, dw, type);
+         }
+      } else {
+         fprintf(f, "  [%4u] 0x%08" PRIX32 "\n", i, dw);
+         --payload_remaining;
+      }
+   }
+
+   fflush(f);
+   fsync(fileno(f));
+   fclose(f);
+}
 
 static struct pipe_fence_handle *radeon_cs_create_fence(struct radeon_cmdbuf *rcs);
 static void radeon_fence_reference(struct radeon_winsys *ws,
@@ -481,6 +600,9 @@ void radeon_drm_cs_emit_ioctl_oneshot(void *job, void *gdata, int thread_index)
    struct radeon_cs_context *csc = cs->cst;
    unsigned i;
    int r;
+
+   radeon_drm_cs_dump_ib((uint32_t)cs->ip_type, csc->num_relocs, csc->relocs,
+                         csc->chunks[0].length_dw, csc->buf);
 
    r = drmCommandWriteRead(csc->fd, DRM_RADEON_CS,
                            &csc->cs, sizeof(struct drm_radeon_cs));

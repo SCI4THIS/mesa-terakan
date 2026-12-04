@@ -675,6 +675,170 @@ terakan_physical_device_get_capabilities(
    properties_out->maxPerSetDescriptors = max_per_set_descriptors;
    properties_out->maxMemoryAllocationSize = max_memory_allocation_size;
 
+   /* VK_KHR_storage_buffer_storage_class (#132, Vulkan 1.1). API-less extension; promotes SPIR-V
+    * StorageBuffer storage class as an alternative to Uniform for SSBOs. terakan_nir_lower_bindings
+    * already lowers SSBO loads/stores through the same nir_load_buffer_resource_r600 path whether
+    * they came from SPIR-V's Uniform-with-BufferBlock or StorageBuffer, so advertising is free.
+    */
+   extensions_out->KHR_storage_buffer_storage_class = true;
+
+   /* VK_KHR_relaxed_block_layout (#145, Vulkan 1.1). API-less extension; relaxes the SPIR-V
+    * ArrayStride / MatrixStride rules for scalar-sized members. SFN consumes nir load_ubo /
+    * load_ssbo intrinsics with arbitrary byte offsets, so the relaxed layout flows through
+    * naturally.
+    */
+   extensions_out->KHR_relaxed_block_layout = true;
+
+   /* VK_KHR_shader_draw_parameters (#64, Vulkan 1.1). Exposes gl_BaseVertex / gl_BaseInstance /
+    * gl_DrawID. SFN routes all three through the draw-parameters CB
+    * (`sfn/sfn_shader_vs.cpp:530-540`), so advertising the feature is sufficient — the SPIR-V
+    * capability is auto-derived by vk_physical_device_get_spirv_capabilities from the feature
+    * bit.
+    */
+   extensions_out->KHR_shader_draw_parameters = true;
+   features_out->shaderDrawParameters = true;
+
+   /* VK_KHR_descriptor_update_template (#86, Vulkan 1.1). Create/Destroy are provided by vk_runtime
+    * (`vk_common_CreateDescriptorUpdateTemplate` / `vk_common_DestroyDescriptorUpdateTemplate` in
+    * `src/vulkan/runtime/vk_descriptor_update_template.c`); the driver supplies
+    * `terakan_UpdateDescriptorSetWithTemplate`, which walks the stored template entries and
+    * replays each as a VkWriteDescriptorSet through the existing `terakan_UpdateDescriptorSets`
+    * dispatch. When the template's packing stride matches the natural info-struct size, the whole
+    * array goes in a single write; otherwise one write per array element.
+    */
+   extensions_out->KHR_descriptor_update_template = true;
+
+   /* VK_KHR_maintenance1 (#71, Vulkan 1.1). Grab bag of small API additions: negative-viewport
+    * height (vk_runtime translates), `vkTrimCommandPool` (no-op — the command-buffer pool allocator
+    * does not retain blocks across resets in this driver, see `terakan_command_pool.c`),
+    * `VK_FORMAT_FEATURE_TRANSFER_SRC_BIT` / `TRANSFER_DST_BIT` in format-features (already
+    * reported), and `VK_ERROR_OUT_OF_POOL_MEMORY` as an allocation return (already used in
+    * `terakan_AllocateDescriptorSets`). No feature struct; just advertise.
+    */
+   extensions_out->KHR_maintenance1 = true;
+
+   /* VK_KHR_maintenance2 (#118, Vulkan 1.1). Grab bag: `VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE`
+    * (vk_runtime image view synth handles the aliasing), `VK_IMAGE_CREATE_EXTENDED_USAGE_BIT`
+    * (vk_image_view consults it), stencil-only blit (meta blit shader family already handles the
+    * stencil aspect), tessellation domain-origin control (SFN tessellation path honours the NIR
+    * `tess_ccw` flag), and image-view usage override via VkImageViewUsageCreateInfo (consumed by
+    * vk_image_view). No feature struct for this extension at the core-1.1 fold-in level.
+    */
+   extensions_out->KHR_maintenance2 = true;
+
+   /* VK_KHR_variable_pointers (#121, Vulkan 1.1). Exposes variablePointersStorageBuffer and the
+    * stronger variablePointers feature, both derived from NIR deref lowering which already handles
+    * non-constant resource indices for SSBO ops (same plumbing as the
+    * shaderStorageBufferArrayDynamicIndexing path). SPIR-V capabilities (VariablePointers,
+    * VariablePointersStorageBuffer) are auto-derived from the feature bits by
+    * vk_physical_device_get_spirv_capabilities.
+    */
+   extensions_out->KHR_variable_pointers = true;
+   features_out->variablePointersStorageBuffer = true;
+   features_out->variablePointers = true;
+
+   /* VK_KHR_multiview (#54, Vulkan 1.1). Multiview is wired through the dynamic-rendering viewMask
+    * on the draw-side (`terakan_CmdBeginRendering` captures `VkRenderingInfo::viewMask` into
+    * `terakan_state_draw::view_mask`, and `terakan_CmdDraw` / `terakan_CmdDrawIndexed` multiply
+    * `instanceCount` by `popcount(view_mask)`) and on the shader side by `terakan_nir_lower_multiview`
+    * (modelled on `anv_nir_lower_multiview.c`), which runs in `terakan_shader_spirv_to_nir` with the
+    * `viewMask` read from `VkPipelineRenderingCreateInfo` at pipeline-create time. The VS rewrites
+    * `load_instance_id` to `raw_instance_id / popcount` and emits a `view_index` value that is
+    * stored to `VARYING_SLOT_LAYER` (for layered rendering) and `VARYING_SLOT_VIEW_INDEX` (as a
+    * flat interstage for FS `gl_ViewIndex`); the FS lowers `load_view_index` to `load_layer_id`.
+    *
+    * maxMultiviewViewCount = 6 is the Vulkan 1.1 spec minimum, more than enough for stereo (2) and
+    * cube-array single-pass (6). `maxMultiviewInstanceIndex` is the maximum raw instance index
+    * (user `instanceCount * popcount(view_mask) + firstInstance - 1`); we cap it at UINT32_MAX / 6
+    * so the multiply in terakan_CmdDraw can't overflow for a view_mask with all 6 views enabled.
+    *
+    * `multiviewGeometryShader` / `multiviewTessellationShader` stay `false` because neither
+    * `geometryShader` nor `tessellationShader` is advertised, and the dependent-feature table in
+    * the Vulkan spec requires those to be `false` whenever the parent stage is `false`.
+    */
+   extensions_out->KHR_multiview = true;
+   features_out->multiview = true;
+   features_out->multiviewGeometryShader = false;
+   features_out->multiviewTessellationShader = false;
+   properties_out->maxMultiviewViewCount = 6;
+   properties_out->maxMultiviewInstanceIndex = UINT32_MAX / 6;
+
+   /* VkPhysicalDeviceSubgroupProperties (Vulkan 1.1 core). Evergreen pixel wavefront is 64 lanes;
+    * subgroupSize mirrors `.group_non_uniform_subgroup_size` set in terakan_shader.c. Expose the
+    * minimum required operation class — BASIC — for 1.1 conformance; that covers
+    * OpGroupNonUniformElect (lowered by SFN's nir_lower_subgroups via
+    * `.lower_elect = true` → ballot + find_lsb, and SFN already handles ballot codegen for
+    * GL_KHR_shader_subgroup on Evergreen), subgroup barrier / memory barrier (plain NIR barriers),
+    * and the SubgroupSize / SubgroupLocalInvocationId built-ins. Supported stages are compute and
+    * fragment (the two SFN stages with per-lane wave-qualified execution masks); quad operations
+    * across non-fragment stages are not supported. Expanding to VOTE / BALLOT / ARITHMETIC / etc.
+    * is a follow-up (tasks #26-#27 of active-vulkan-1.1.md).
+    */
+   properties_out->subgroupSize = 64;
+   properties_out->subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+   properties_out->subgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT;
+   properties_out->subgroupQuadOperationsInAllStages = VK_FALSE;
+   /* VK_SUBGROUP_FEATURE_VOTE_BIT, BALLOT_BIT, ARITHMETIC_BIT, SHUFFLE_BIT, SHUFFLE_RELATIVE_BIT,
+    * CLUSTERED_BIT, QUAD_BIT: deliberately deferred. All optional in Vulkan 1.1; exposing them
+    * requires confirming SFN's R600 backend emits the corresponding hardware instructions on
+    * non-trivial predicates. The r600 gallium driver advertises GL_KHR_shader_subgroup via the
+    * same nir_lower_subgroups pass (see `sfn_nir.cpp:725-735`) but Terakan hasn't exercised
+    * ballot / vote codegen through the Vulkan SPIR-V pipeline yet. Follow-up: tasks #26 and #27
+    * of active-vulkan-1.1.md.
+    */
+
+   /* VK_KHR_16bit_storage (#84, Vulkan 1.1). Deliberately deferred. All four feature bits are
+    * optional in 1.1, and Evergreen has no native 16-bit ALU — enabling any would require
+    * `nir_lower_mediump_io` + `nir_lower_bit_size` to pack/unpack to 32-bit around loads/stores,
+    * and extra pack/unpack hooks in the VS→PS interstage for `storageInputOutput16`. Not required
+    * for 1.1 conformance. Follow-up: task #30 of active-vulkan-1.1.md.
+    */
+   features_out->storageBuffer16BitAccess = false;
+   features_out->uniformAndStorageBuffer16BitAccess = false;
+   features_out->storagePushConstant16 = false;
+   features_out->storageInputOutput16 = false;
+
+   /* VK_KHR_external_semaphore (#78, Vulkan 1.1) and VK_KHR_external_fence (#114, Vulkan 1.1).
+    * Core-promoted pairs that let callers chain VkExportSemaphoreCreateInfo /
+    * VkExportFenceCreateInfo without being refused — the capabilities query (also core 1.1,
+    * handled by vk_common_GetPhysicalDeviceExternalSemaphore/FenceProperties) reports an empty
+    * set of exportable handle types since the legacy radeon KMS driver's sync primitives do not
+    * expose sync-file (see `winsys/drm_radeon/terakan_physical_device_drm_radeon.c:320-328`), so
+    * the _fd handle type is not advertised. Reporting empty handle types is spec-compliant.
+    * Tasks #34 / #35 (external_semaphore_fd / external_fence_fd) are therefore deferred — the
+    * legacy radeon kernel driver, unlike amdgpu, has no DRM_RADEON_GEM_WAIT_IDLE_WITH_SYNC_FILE
+    * or equivalent ioctl to produce a sync_file FD from a GPU command submission.
+    */
+   extensions_out->KHR_external_semaphore = true;
+   extensions_out->KHR_external_fence = true;
+
+   /* VK_KHR_device_group (#61, Vulkan 1.1). Reports a trivial single-device group: all queries
+    * about peer-device access, physical-device masks, and multi-device rendering resolve to the
+    * one-element case. The vk_runtime per-device entrypoints
+    * (`vkGetDeviceGroupPeerMemoryFeatures`, etc.) handle this natively given the physical-device
+    * enumeration from the instance side returns a single device per group. No multi-GPU plumbing
+    * — Evergreen Vulkan is strictly single-adapter.
+    */
+   extensions_out->KHR_device_group = true;
+
+   /* VK_KHR_sampler_ycbcr_conversion (#157, Vulkan 1.1). Deferred: multi-planar image layout,
+    * Y/U/V plane view synthesis, and the YCbCr→RGB sampler conversion matrix would each add a
+    * nontrivial amount of code (meta blit for plane fill-in, sampler-state YCbCr matrix, planar
+    * image view creation). The feature is advertised as unsupported — `samplerYcbcrConversion =
+    * false` is spec-compliant for a 1.1 driver, since the KHR extension having been promoted to
+    * core does not require it be reported supported. Revisit if a CTS 1.1 subtest demands it.
+    */
+   features_out->samplerYcbcrConversion = false;
+
+   /* `protectedMemory` (Vulkan 1.1 core feature, not a KHR extension). Deferred: Evergreen has no
+    * DRM-protected buffer path (no equivalent of the SI+ `TMZ`/`SECURE` encrypted memory flag);
+    * the kernel radeon KMS driver does not expose any protected-content marker on BOs either. The
+    * Vulkan 1.1 spec explicitly permits `protectedMemory = false` on conformant 1.1
+    * implementations; only the Memory Protection feature bit is mandatory-to-report, not
+    * mandatory-to-support.
+    */
+   features_out->protectedMemory = false;
+
    /* VK_KHR_timeline_semaphore (#208, Vulkan 1.2). */
    extensions_out->KHR_timeline_semaphore = true;
    features_out->timelineSemaphore = true;
@@ -693,6 +857,16 @@ terakan_physical_device_get_capabilities(
 
    /* VK_KHR_map_memory2 (#272). */
    extensions_out->KHR_map_memory2 = true;
+
+   /* VK_EXT_pipeline_creation_cache_control (#298, Vulkan 1.3). Terakan has no pipeline cache, so
+    * every pipeline create entails a fresh compile. The one observable hook required by the
+    * extension is `VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT`: when set, the
+    * create-pipeline entrypoints short-circuit with `VK_PIPELINE_COMPILE_REQUIRED` since we would
+    * always need to compile. The feature bit itself is informational — applications gate on it
+    * before passing the flag.
+    */
+   extensions_out->EXT_pipeline_creation_cache_control = true;
+   features_out->pipelineCreationCacheControl = true;
 
    /* VK_EXT_texel_buffer_alignment (#282, Vulkan 1.3). */
    extensions_out->EXT_texel_buffer_alignment = true;

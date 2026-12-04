@@ -23,6 +23,8 @@
 
 #include "terakan_hw_state.h"
 
+#include <stdio.h>
+
 #include "terakan_command_buffer.h"
 #include "terakan_physical_device.h"
 
@@ -215,6 +217,15 @@ terakan_hw_state_draw_emit_sq_pgm_vs(struct terakan_gfx_command_writer * const c
    *packet++ = PKT3(PKT3_SET_CONTEXT_REG, 1, 0);
    *packet++ = TERAKAN_CONTEXT_REG_OFFSET(R_02881C_PA_CL_VS_OUT_CNTL);
    *packet++ = shader->stage.vs.pa_cl_vs_out_cntl;
+   /* TERAKAN_INSTR: what the command writer actually emits for PA_CL_VS_OUT_CNTL at draw time.
+    * Pair with the 3 compile-time probes to see whether static_state is being overwritten or
+    * whether a different VS is bound than the one that compiled with the LAYER export. */
+   fprintf(stderr,
+           "TERAKAN_INSTR[hw_emit]: emit_sq_pgm_vs shader=%p pa_cl_vs_out_cntl=0x%08x "
+           "sq_pgm_resources=[0x%08x,0x%08x] program_va_shr8=0x%08x\n",
+           (void const *)shader, shader->stage.vs.pa_cl_vs_out_cntl,
+           shader->sq_pgm_resources[0], shader->sq_pgm_resources[1],
+           shader->program_va_shr8);
 
    terakan_gfx_command_writer_emit_done(command_writer, packet);
 }
@@ -338,7 +349,8 @@ terakan_hw_state_draw_emit_sq_pgm_cs(struct terakan_gfx_command_writer * const c
       return;
    }
 
-   *packet++ = PKT3(PKT3_SET_CONTEXT_REG, pgm_register_count, 0);
+   *packet++ = PKT3(PKT3_SET_CONTEXT_REG, pgm_register_count, 0) |
+               TERAKAN_PKT3_SHADER_TYPE_CS;
    *packet++ = TERAKAN_CONTEXT_REG_OFFSET(R_0288D0_SQ_PGM_START_LS);
    uint32_t const * const packet_pgm_start = packet;
    *packet++ = shader->program_va_shr8;
@@ -351,21 +363,22 @@ terakan_hw_state_draw_emit_sq_pgm_cs(struct terakan_gfx_command_writer * const c
                                                 shader->program_bo, true, false,
                                                 TERAKAN_BO_PRIORITY_SHADER_BINARY));
 
-   *packet++ = PKT3(PKT3_SET_CONTEXT_REG, num_thread_register_count, 0);
+   *packet++ = PKT3(PKT3_SET_CONTEXT_REG, num_thread_register_count, 0) |
+               TERAKAN_PKT3_SHADER_TYPE_CS;
    *packet++ = TERAKAN_CONTEXT_REG_OFFSET(R_0286EC_SPI_COMPUTE_NUM_THREAD_X);
    *packet++ = shader->stage.cs.workgroup_size[0];
    *packet++ = shader->stage.cs.workgroup_size[1];
    *packet++ = shader->stage.cs.workgroup_size[2];
 
-   *packet++ = PKT3(PKT3_SET_CONTEXT_REG, 1, 0);
+   *packet++ = PKT3(PKT3_SET_CONTEXT_REG, 1, 0) | TERAKAN_PKT3_SHADER_TYPE_CS;
    *packet++ = TERAKAN_CONTEXT_REG_OFFSET(R_0288E8_SQ_LDS_ALLOC);
    *packet++ = sq_lds_alloc;
 
-   *packet++ = PKT3(PKT3_SET_CONFIG_REG, 1, 0);
+   *packet++ = PKT3(PKT3_SET_CONFIG_REG, 1, 0) | TERAKAN_PKT3_SHADER_TYPE_CS;
    *packet++ = TERAKAN_CONFIG_REG_OFFSET(R_008970_VGT_NUM_INDICES);
    *packet++ = block_threads;
 
-   *packet++ = PKT3(PKT3_SET_CONFIG_REG, 1, 0);
+   *packet++ = PKT3(PKT3_SET_CONFIG_REG, 1, 0) | TERAKAN_PKT3_SHADER_TYPE_CS;
    *packet++ = TERAKAN_CONFIG_REG_OFFSET(R_0089AC_VGT_COMPUTE_THREAD_GROUP_SIZE);
    *packet++ = block_threads;
 
@@ -989,7 +1002,8 @@ terakan_hw_state_draw_emit_cb_color(struct terakan_gfx_command_writer * const co
             return;
          }
 
-         *packet++ = PKT3(PKT3_SET_CONTEXT_REG, register_count, 0);
+         *packet++ = PKT3(PKT3_SET_CONTEXT_REG, register_count, 0) |
+                     (command_writer->is_compute_active ? TERAKAN_PKT3_SHADER_TYPE_CS : 0u);
          *packet++ = TERAKAN_CONTEXT_REG_OFFSET(R_028C60_CB_COLOR0_BASE + register_offset);
 
          struct terakan_color_meta_descriptor const * const meta_descriptor =
@@ -1153,7 +1167,8 @@ terakan_hw_state_draw_emit_resource(struct terakan_gfx_command_writer * const co
       return false;
    }
 
-   *packet++ = PKT3(PKT3_SET_RESOURCE, 8, 0);
+   *packet++ = PKT3(PKT3_SET_RESOURCE, 8, 0) |
+               (command_writer->is_compute_active ? TERAKAN_PKT3_SHADER_TYPE_CS : 0u);
    *packet++ = 8 * global_index;
    uint32_t const * const packet_descriptor = packet;
    memcpy(packet, descriptor, sizeof(uint32_t) * 8);
@@ -2248,6 +2263,18 @@ terakan_hw_state_draw_set_cb_color1_dual_source(struct terakan_hw_state_draw * c
                                            S_028C70_SOURCE_FORMAT(source_format));
 }
 
+void
+terakan_hw_state_draw_set_cb_color_disabled(struct terakan_hw_state_draw * const state,
+                                            uint32_t const color_index)
+{
+   /* unbound_info = 0: FORMAT = INVALID, SOURCE_FORMAT = 0. The slot is inactive for both
+    * the CB tile pipeline and shader export; the per-slot BASE/PITCH/SIZE/SLICE packet is not
+    * emitted (the impl writes only INFO when bo == NULL). Mirrors the dual-source unbind path
+    * but for arbitrary slots with no SOURCE_FORMAT requirement.
+    */
+   terakan_hw_state_draw_set_cb_color_impl(state, color_index, NULL, NULL, NULL, 0u);
+}
+
 static void
 terakan_hw_state_draw_set_sq_kcache_buffer(
    struct terakan_hw_state_draw * const state, uint32_t const index, uint32_t const size_lines,
@@ -2938,6 +2965,19 @@ terakan_hw_state_draw_restore_cb_state_after_compute(struct terakan_hw_state_dra
     */
    state->cb_color.modified = state->cb_color.ever_written;
    BITSET_SET(state->state_modified, TERAKAN_HW_STATE_DRAW_INDEX_CB_COLOR);
+
+   /* Clear SQ_PGM_CS's ever_written bit. The compute dispatch set it so emit_modified would
+    * drain the compute preamble (SQ_PGM_START_LS, SPI_COMPUTE_NUM_THREAD_X/Y/Z, SQ_LDS_ALLOC,
+    * VGT_NUM_INDICES, VGT_COMPUTE_THREAD_GROUP_SIZE) for THIS dispatch. But ever_written
+    * persists across IB splits, and the next graphics IB's open path runs emit_all over
+    * every ever_written bit — which re-emits _emit_sq_pgm_cs into the graphics stream,
+    * overwriting the preamble's SQ_LDS_ALLOC=0 with the compute (num_waves<<14) value and
+    * leaking the compute LS program pointer into graphics context. VS waves then fail to
+    * launch and all draws produce zero fragments (observed on
+    * dEQP-VK.multiview.draw_indirect.no_queries.15 with viewMask=15 popcount=4). Each
+    * subsequent compute dispatch re-sets both ever_written and state_modified on SQ_PGM_CS
+    * before its own emit_modified, so clearing ever_written here loses nothing. */
+   BITSET_CLEAR(state->state_ever_written, TERAKAN_HW_STATE_DRAW_INDEX_SQ_PGM_CS);
 }
 
 void

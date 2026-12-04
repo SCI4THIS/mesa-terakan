@@ -99,7 +99,7 @@ public:
 private:
    SfnLog::LogFlag m_flag;
    const char *m_msg;
-   static int m_indention;
+   static thread_local int m_indention;
 };
 
 #ifndef NDEBUG

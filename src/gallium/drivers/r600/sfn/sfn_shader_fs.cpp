@@ -12,6 +12,7 @@
 #include "sfn_instr_fetch.h"
 #include "sfn_instr_tex.h"
 
+#include <cstdlib>
 #include <sstream>
 
 namespace r600 {
@@ -458,6 +459,31 @@ FragmentShader::emit_export_pixel(nir_intrinsic_instr& intr)
    if (semantics.location == FRAG_RESULT_COLOR ||
        (semantics.location >= FRAG_RESULT_DATA0 &&
         semantics.location <= FRAG_RESULT_DATA7)) {
+
+      /* TERAKAN_DEBUG_FORCE_PS_CONST_RED: replace the PS color export source
+       * with literal (1.0, 0.0, 0.0, 1.0). Diagnostic probe for multiview
+       * blanking — distinguishes VS→PS data-flow bugs (red appears) from
+       * post-PS SX/CB/coverage bugs (still blank). */
+      static const bool force_const_red =
+         getenv("TERAKAN_DEBUG_FORCE_PS_CONST_RED") != nullptr;
+      if (force_const_red) {
+         auto& vf = value_factory();
+         auto red = vf.temp_vec4(pin_group, {0, 1, 2, 3});
+         emit_instruction(new AluInstr(op1_mov, red[0],
+                                       vf.inline_const(ALU_SRC_1, 0),
+                                       AluInstr::write));
+         emit_instruction(new AluInstr(op1_mov, red[1],
+                                       vf.inline_const(ALU_SRC_0, 0),
+                                       AluInstr::write));
+         emit_instruction(new AluInstr(op1_mov, red[2],
+                                       vf.inline_const(ALU_SRC_0, 0),
+                                       AluInstr::write));
+         emit_instruction(new AluInstr(op1_mov, red[3],
+                                       vf.inline_const(ALU_SRC_1, 0),
+                                       AluInstr::write));
+         value = red;
+         write_mask = 0xf;
+      }
 
       ShaderOutput output(driver_location, write_mask);
       output.set_frag_result(static_cast<gl_frag_result>(semantics.location));

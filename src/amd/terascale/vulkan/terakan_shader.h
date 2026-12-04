@@ -115,11 +115,16 @@ struct terakan_shader_impl {
 
 struct terakan_device;
 
-/* Converts SPIR-V to NIR and performs pre-link lowerings. */
+/* Converts SPIR-V to NIR and performs pre-link lowerings. `view_mask` is the
+ * VkPipelineRenderingCreateInfo::viewMask of the render pass the pipeline is being compiled
+ * against (0 for compute, and for graphics pipelines not declared against a multiview render
+ * pass). See `terakan_nir_lower_multiview` for how it's consumed.
+ */
 nir_shader * terakan_shader_spirv_to_nir(struct terakan_device * device, size_t spirv_size_bytes,
                                          uint32_t const * spirv, mesa_shader_stage stage,
                                          char const * entrypoint,
-                                         VkSpecializationInfo const * specialization_info);
+                                         VkSpecializationInfo const * specialization_info,
+                                         uint32_t view_mask);
 
 void terakan_shader_lower_and_optimize_post_link(
    nir_shader * nir, struct terakan_pipeline_layout const * pipeline_layout,

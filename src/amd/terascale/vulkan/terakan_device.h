@@ -82,6 +82,12 @@ struct terakan_device {
     */
    struct terakan_shader_impl query_copy_shader;
 
+   /* VK_KHR_multiview `vkCmdDrawIndirect` / `vkCmdDrawIndexedIndirect`
+    * instance-multiply patcher. Built eagerly at device creation (see
+    * `terakan_device_multiview_indirect_shader_init`).
+    */
+   struct terakan_shader_impl multiview_indirect_shader;
+
    /* Uses a program from meta_shaders_bo. */
    struct terakan_vertex_input_static_state empty_vertex_input;
 

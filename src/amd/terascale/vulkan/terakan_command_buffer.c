@@ -40,14 +40,19 @@
 #include "gallium/drivers/r600/r600d_common.h"
 #include "util/bitscan.h"
 #include "util/macros.h"
+#include "util/u_debug.h"
 #include "vk_alloc.h"
 #include "vk_log.h"
 
 #include <assert.h>
+#include <inttypes.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 void
 terakan_bo_reference_writer_reset(struct terakan_bo_reference_writer * const writer,
@@ -60,6 +65,122 @@ terakan_bo_reference_writer_reset(struct terakan_bo_reference_writer * const wri
    writer->reference_count = 0;
 
    BITSET_ZERO(writer->map_entries_used);
+}
+
+/* --- TERAKAN_DEBUG_DUMP_SCRATCH probe --------------------------------------
+ *
+ * Multiview-indirect scratch is CPU-mapped (HOST_VISIBLE | HOST_COHERENT). To
+ * answer "is PFP fetching correct patched VkDrawIndirectCommand data?", the
+ * queue layer waits for the compute IB's BO fence and then CPU-reads the
+ * mapping. The probe mechanism carries the (bo, mapping, size, label) tuple
+ * from the dispatch site (`terakan_meta_compute_multiview_indirect.c`) to the
+ * submission loop (`terakan_queue.c`) via per-IB probe slots.
+ *
+ * Two probes bracket the compute→graphics IB boundary:
+ *   - post_submit (on the compute IB): wait on BO fence, then dump
+ *   - pre_submit  (on the graphics IB): dump immediately (the prior wait
+ *     already brought the memory into a defined state)
+ * Both dumps read the same bytes; differing output would indicate CPU-side
+ * mutation between the two sites — a sanity check, not the primary signal.
+ */
+
+char const *
+terakan_debug_scratch_probe_env_path(void)
+{
+   static char const * cached_path = NULL;
+   static _Atomic bool initialized = false;
+   if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
+      /* `debug_get_option` is itself cached internally; the double-init here is harmless. */
+      char const * const path = debug_get_option("TERAKAN_DEBUG_DUMP_SCRATCH", NULL);
+      cached_path = (path != NULL && path[0] != '\0') ? path : NULL;
+      atomic_store_explicit(&initialized, true, memory_order_release);
+   }
+   return cached_path;
+}
+
+void
+terakan_debug_attach_scratch_probe(struct terakan_gfx_command_writer * const command_writer,
+                                   char const * const label, struct terakan_bo const * const bo,
+                                   void const * const mapping, uint32_t const size_bytes)
+{
+   if (terakan_debug_scratch_probe_env_path() == NULL) {
+      return;
+   }
+   if (command_writer->indirect_buffer == NULL) {
+      /* No IB open — nothing to attach to; the next new_indirect_buffer will miss it too
+       * since pending_pre_submit_scratch_probe_count is only grown while the dispatch IB
+       * is live.
+       */
+      return;
+   }
+
+   struct terakan_command_buffer_indirect_buffer * const ib = command_writer->indirect_buffer;
+   if (ib->post_submit_scratch_probe_count >= TERAKAN_DEBUG_SCRATCH_PROBE_MAX ||
+       command_writer->pending_pre_submit_scratch_probe_count
+          >= TERAKAN_DEBUG_SCRATCH_PROBE_MAX) {
+      /* Dropping is strictly better than clobbering a prior probe — a clobber turns the
+       * dump into a lie (first probe's data disappears). Bump TERAKAN_DEBUG_SCRATCH_PROBE_MAX
+       * if a dispatch legitimately needs more probes than headroom allows.
+       */
+      fprintf(stderr,
+              "terakan: scratch probe '%s' dropped — exceeded TERAKAN_DEBUG_SCRATCH_PROBE_MAX (%u)\n",
+              label, (unsigned)TERAKAN_DEBUG_SCRATCH_PROBE_MAX);
+      return;
+   }
+
+   struct terakan_debug_scratch_probe probe = {
+      .bo         = bo,
+      .mapping    = mapping,
+      .size_bytes = size_bytes,
+   };
+   size_t const label_max = sizeof(probe.label) - 1u;
+   size_t const label_len = strnlen(label, label_max);
+   memcpy(probe.label, label, label_len);
+   probe.label[label_len] = '\0';
+
+   ib->post_submit_scratch_probes[ib->post_submit_scratch_probe_count++] = probe;
+
+   /* Queue up the same probe as pre-submit on the next IB — picked up by
+    * `terakan_gfx_command_writer_new_indirect_buffer`.
+    */
+   command_writer->pending_pre_submit_scratch_probes
+      [command_writer->pending_pre_submit_scratch_probe_count++] = probe;
+}
+
+void
+terakan_debug_dump_scratch_probe(struct terakan_debug_scratch_probe const * const probe,
+                                 char const * const phase)
+{
+   char const * const path = terakan_debug_scratch_probe_env_path();
+   if (path == NULL) {
+      return;
+   }
+
+   static _Atomic uint64_t next_seq = 0;
+   uint64_t const seq = atomic_fetch_add(&next_seq, 1);
+
+   FILE * const f = fopen(path, "a");
+   if (f == NULL) {
+      return;
+   }
+
+   fprintf(f, "=== SCRATCH seq=%" PRIu64 " phase=%s label=%s size=%" PRIu32 " ===\n",
+           seq, phase, probe->label, probe->size_bytes);
+
+   uint32_t const * const words = (uint32_t const *)probe->mapping;
+   uint32_t const dword_count   = probe->size_bytes / (uint32_t)sizeof(uint32_t);
+   for (uint32_t i = 0; i < dword_count; i += 4u) {
+      uint32_t const line_end = MIN2(i + 4u, dword_count);
+      fprintf(f, "  [%4" PRIu32 "]", i);
+      for (uint32_t j = i; j < line_end; ++j) {
+         fprintf(f, " %08" PRIX32, words[j]);
+      }
+      fputc('\n', f);
+   }
+
+   fflush(f);
+   fsync(fileno(f));
+   fclose(f);
 }
 
 uint32_t
@@ -329,6 +450,9 @@ terakan_command_buffer_new_indirect_buffer(struct terakan_command_buffer * const
    indirect_buffer->indirect_buffer_size_dwords = 0;
    indirect_buffer->relocation_count = 0;
 
+   indirect_buffer->pre_submit_scratch_probe_count  = 0;
+   indirect_buffer->post_submit_scratch_probe_count = 0;
+
    list_addtail(&indirect_buffer->link, &command_buffer->indirect_buffers);
 
    return indirect_buffer;
@@ -455,9 +579,11 @@ terakan_gfx_command_writer_split_for_draw_compute_switch(
     * mode transition — the queue submits the resulting IBs in list order, so the next IB's preamble
     * re-establishes the destination mode's register state.
     *
-    * Dormant today: `is_compute_active` never flips because `vkCreateComputePipelines` still returns
-    * `VK_ERROR_FEATURE_NOT_PRESENT` (`terakan_pipeline.c:122-138`). active-vulkan-1.0.md task #10
-    * sub-step (a.2).
+    * `vkCreateComputePipelines` still returns `VK_ERROR_FEATURE_NOT_PRESENT`
+    * (`terakan_pipeline.c:122-138`), but the multiview-indirect patcher issues
+    * `PKT3_DISPATCH_DIRECT` internally via `terakan_gfx_command_writer_before_app_dispatch`, so
+    * mode flips do happen inside a command buffer today. active-vulkan-1.0.md task #10 sub-step
+    * (a.2).
     */
    if (command_writer->indirect_buffer == NULL ||
        command_writer->is_compute_active == entering_compute) {
@@ -468,26 +594,50 @@ terakan_gfx_command_writer_split_for_draw_compute_switch(
     * CB/RAT flush into the new IB would let its preamble invalidate caches and change shared state
     * before the previous mode's writes have become visible.
     *
-    * Read-cache invalidations (TC/VC/SH) must execute after the new IB preamble has established the
-    * destination context — otherwise the new mode may retain stale lines. Save them aside, let the
-    * barrier emitter drain everything, then re-queue them for the next IB.
+    * Destination-side actions — read-cache invalidations (TC/VC/SH) and the PFP→ME sync — must
+    * execute after the new IB preamble has established the destination context. Save them aside,
+    * let the barrier emitter drain everything into the old IB, then re-queue them so they land in
+    * the next IB before its first draw/dispatch. The PFP→ME sync in particular is load-bearing
+    * for the multiview-indirect patcher: without it, the PFP of the graphics IB could prefetch
+    * the patched VkDrawIndirectCommand bytes before the ME has completed the compute dispatch
+    * that wrote them, giving the CP garbage draw parameters and hanging the ring.
     */
    if (!entering_compute) {
       /* A dispatch may be followed by graphics without an intervening compute dispatch — finish and
        * publish its RAT writes while the compute IB is still active.
+       *
+       * SYNC_PFP_TO_ME is deferred to the destination IB by the extract/restore dance below —
+       * the multiview-indirect patcher's dispatch writes `VkDrawIndirectCommand` data that the
+       * next graphics IB's `PKT3_DRAW_INDEX_INDIRECT` reads through PFP. Without this flag, PFP
+       * never re-fetches past its pre-dispatch prefetch, reads stale args, and stalls ring 0 on
+       * `dEQP-VK.multiview.draw_indirect.no_queries.8`.
        */
       command_writer->pending_barrier_actions |=
          TERAKAN_BARRIER_ACTION_PARTIAL_FLUSH_CS | TERAKAN_BARRIER_ACTION_FLUSH_INV_CB_UAV |
-         TERAKAN_BARRIER_ACTION_INV_TC | TERAKAN_BARRIER_ACTION_INV_VC |
-         TERAKAN_BARRIER_ACTION_INV_SH;
+         TERAKAN_BARRIER_ACTION_CACHE_FLUSH_AND_INV | TERAKAN_BARRIER_ACTION_INV_TC |
+         TERAKAN_BARRIER_ACTION_INV_VC | TERAKAN_BARRIER_ACTION_INV_SH |
+         TERAKAN_BARRIER_ACTION_SYNC_PFP_TO_ME;
    }
-   enum terakan_barrier_action_flags const destination_cache_invalidations =
+   enum terakan_barrier_action_flags const deferred_destination_actions =
       command_writer->pending_barrier_actions &
       (TERAKAN_BARRIER_ACTION_INV_TC | TERAKAN_BARRIER_ACTION_INV_VC |
-       TERAKAN_BARRIER_ACTION_INV_SH);
+       TERAKAN_BARRIER_ACTION_INV_SH | TERAKAN_BARRIER_ACTION_SYNC_PFP_TO_ME);
+   /* SYNC_PFP_TO_ME is meaningless in the closing IB (nothing in it reads indirect state after
+    * it's emitted) and we need it to actually fire in the destination IB before the next
+    * draw-indirect. Mask it out of the drain so `emit_pending_actions` doesn't absorb and discard
+    * it; the TC/VC/SH invalidations are left double-emitted (benign) for backwards compatibility.
+    */
+   command_writer->pending_barrier_actions &= ~TERAKAN_BARRIER_ACTION_SYNC_PFP_TO_ME;
    terakan_barrier_emit_pending_actions(command_writer);
    terakan_gfx_command_writer_end_indirect_buffer(command_writer);
-   command_writer->pending_barrier_actions |= destination_cache_invalidations;
+   command_writer->pending_barrier_actions |= deferred_destination_actions;
+
+   /* Flip the mode flag so the next IB's preamble (`terakan_gfx_command_writer_emit_preamble`)
+    * programs the destination mode's registers. Without this the flag stays `true` after
+    * `before_app_dispatch`, causing the next graphics IB to receive the compute-mode preamble
+    * and the CP to execute `PKT3_DRAW_*` against a compute-configured pipeline — a ring hang.
+    */
+   command_writer->is_compute_active = entering_compute;
 }
 
 void
@@ -507,8 +657,26 @@ terakan_gfx_command_writer_before_app_dispatch(
    terakan_gfx_command_writer_split_for_draw_compute_switch(command_writer, true);
 
    /* Flushing the entire CB/RAT cache here unconditionally makes long independent compute chains
-    * fully synchronous — but correctness-first until the dispatch path is reachable. */
+    * fully synchronous — but correctness-first until the dispatch path is reachable.
+    */
    command_writer->pending_barrier_actions |= TERAKAN_BARRIER_ACTION_PARTIAL_FLUSH_CS;
+
+   /* TERAKAN_DEBUG_FULL_INVALIDATE_BEFORE_DISPATCH: diagnostic probe for the "first
+    * dispatch works, subsequent drop writes" pattern in the multiview-indirect patcher.
+    * Hypothesis: CB internal RAT write-combine / tile caches hold stale per-slot state
+    * across dispatches, so the second dispatch's new VA writes get silently dropped.
+    * Force a full CB UAV flush + TC/VC/SH read-cache invalidate before every dispatch.
+    * If writes now land on every dispatch, confirmed cache-invalidate issue; we then
+    * narrow down to the minimal mask needed.
+    */
+   if (unlikely(getenv("TERAKAN_DEBUG_FULL_INVALIDATE_BEFORE_DISPATCH") != NULL)) {
+      command_writer->pending_barrier_actions |=
+         TERAKAN_BARRIER_ACTION_FLUSH_INV_CB_UAV |
+         TERAKAN_BARRIER_ACTION_INV_TC |
+         TERAKAN_BARRIER_ACTION_INV_VC |
+         TERAKAN_BARRIER_ACTION_INV_SH;
+   }
+
    terakan_barrier_emit_pending_actions(command_writer);
 
    command_writer->is_compute_active = true;
@@ -654,9 +822,11 @@ terakan_gfx_command_writer_emit_preamble(struct terakan_gfx_command_writer * con
       TERAKAN_CONTEXT_REG_OFFSET(R_028AB8_VGT_VTX_CNT_EN),
       0,
 
-      PKT3(PKT3_SET_CONTEXT_REG, 1, 0),
-      TERAKAN_CONTEXT_REG_OFFSET(R_028B54_VGT_SHADER_STAGES_EN),
-      0,
+      /* VGT_SHADER_STAGES_EN=0 and VGT_LS_HS_CONFIG=0 are written together as a 2-reg seq
+       * in the graphics-IB-only block below (matches r600's `evergreen_state.c:3309-3311`).
+       * They are not emitted on compute IBs — r600's compute preamble (`evergreen_compute.c`)
+       * writes VGT_SHADER_STAGES_EN=CS_ON with pred=2 and never touches VGT_LS_HS_CONFIG.
+       */
 
       PKT3(
          PKT3_SET_CONTEXT_REG,
@@ -683,10 +853,6 @@ terakan_gfx_command_writer_emit_preamble(struct terakan_gfx_command_writer * con
       PKT3(PKT3_SET_CONTEXT_REG, 1, 0),
       TERAKAN_CONTEXT_REG_OFFSET(R_0288F0_SQ_VTX_SEMANTIC_CLEAR),
       UINT32_MAX,
-
-      /*
-       * Shader export.
-       */
 
       PKT3(PKT3_SET_CONTEXT_REG, 1, 0),
       TERAKAN_CONTEXT_REG_OFFSET(R_028350_SX_MISC),
@@ -719,9 +885,11 @@ terakan_gfx_command_writer_emit_preamble(struct terakan_gfx_command_writer * con
       TERAKAN_CONTEXT_REG_OFFSET(R_0286DC_SPI_FOG_CNTL),
       0,
 
-      PKT3(PKT3_SET_CONTEXT_REG, 1, 0),
-      TERAKAN_CONTEXT_REG_OFFSET(R_0286E4_SPI_PS_IN_CONTROL_2),
-      0,
+      /* SPI_PS_IN_CONTROL_2=0 and SPI_COMPUTE_INPUT_CNTL=0 are written together as a 2-reg seq
+       * in the graphics-IB-only block below (matches r600's `evergreen_state.c:3305-3307`).
+       * They are not emitted on compute IBs — r600's compute preamble writes
+       * SPI_COMPUTE_INPUT_CNTL(TID|TGID|...) with pred=2 and leaves SPI_PS_IN_CONTROL_2 alone.
+       */
 
       /*
        * Primitive assembly.
@@ -813,6 +981,131 @@ terakan_gfx_command_writer_emit_preamble(struct terakan_gfx_command_writer * con
    memcpy(packet, draw_context_regs, sizeof(draw_context_regs));
    packet += ARRAY_SIZE(draw_context_regs);
    terakan_gfx_command_writer_emit_done(command_writer, packet);
+
+   /* Graphics-IB-only preamble writes. Mirrors r600's graphics start_cs (`evergreen_state.c`
+    * `evergreen_init_atom_start_cs`, lines 3305-3312) exactly for the registers involved:
+    *   SPI_PS_IN_CONTROL_2=0 + SPI_COMPUTE_INPUT_CNTL=0 as a 2-reg seq at R_0286E4.
+    *   VGT_SHADER_STAGES_EN=0 + VGT_LS_HS_CONFIG=0 as a 2-reg seq at R_028B54.
+    *   VGT_TF_PARAM=0 as a standalone write at R_028B6C.
+    *
+    * These do NOT fire on compute IBs. r600 has a separate `evergreen_init_atom_start_compute_cs`
+    * for compute that writes VGT_SHADER_STAGES_EN=CS_ON and SPI_COMPUTE_INPUT_CNTL(TID|TGID|...)
+    * with pred=2 and never touches VGT_LS_HS_CONFIG / VGT_TF_PARAM / SPI_PS_IN_CONTROL_2 — our
+    * compute preamble block below matches that. An earlier revision of this block zeroed the 4
+    * intermediate tess regs (VGT_LS_SIZE..VGT_HS_PATCH_CONST) and SPI_VS_OUT_ID_1..9, neither of
+    * which r600 writes; that divergence caused a 5b ring-0 stall on 2026-11-17.
+    */
+   if (!command_writer->is_compute_active) {
+      /* 4 dw SPI_PS_IN_CONTROL_2/SPI_COMPUTE_INPUT_CNTL + 4 dw VGT_SHADER_STAGES_EN/LS_HS_CONFIG
+       * + 3 dw VGT_TF_PARAM + 3 dw VGT_NUM_INDICES
+       * + 3 dw SQ_PGM_RESOURCES_LS + 5 dw SPI_COMPUTE_NUM_THREAD_X/Y/Z
+       * + 3 dw VGT_COMPUTE_THREAD_GROUP_SIZE
+       * (compute→graphics context/config-reg leak scrub) = 25 dw.
+       *
+       * NOTE: SQ_PGM_START_LS (R_0288D0) is deliberately NOT reset here. The kernel's radeon
+       * CS parser treats it as a shader-address register that must be followed by a PKT3_NOP
+       * relocation; writing `=0` bare gets the whole IB rejected with
+       * `bad SET_CONTEXT_REG 0x288D0 / Invalid command stream !` (observed 2026-12-01 20:39).
+       * Leaving the stale compute program VA is harmless with VGT_SHADER_STAGES_EN=0 — the LS
+       * stage won't launch waves.
+       */
+      packet = terakan_gfx_command_writer_emit(command_writer, 25, false);
+      if (unlikely(packet == NULL)) {
+         return;
+      }
+      *packet++ = PKT3(PKT3_SET_CONTEXT_REG, 2, 0);
+      *packet++ = TERAKAN_CONTEXT_REG_OFFSET(R_0286E4_SPI_PS_IN_CONTROL_2);
+      *packet++ = 0; /* SPI_PS_IN_CONTROL_2 */
+      *packet++ = 0; /* SPI_COMPUTE_INPUT_CNTL */
+
+      *packet++ = PKT3(PKT3_SET_CONTEXT_REG, 2, 0);
+      *packet++ = TERAKAN_CONTEXT_REG_OFFSET(R_028B54_VGT_SHADER_STAGES_EN);
+      *packet++ = 0; /* VGT_SHADER_STAGES_EN */
+      *packet++ = 0; /* VGT_LS_HS_CONFIG */
+
+      *packet++ = PKT3(PKT3_SET_CONTEXT_REG, 1, 0);
+      *packet++ = TERAKAN_CONTEXT_REG_OFFSET(R_028B6C_VGT_TF_PARAM);
+      *packet++ = 0;
+
+      /* VGT_NUM_INDICES is a CONFIG register (persists across IB boundaries). The compute
+       * dispatch path (`terakan_hw_state_draw_emit_sq_pgm_cs`) writes it to block_threads
+       * (e.g. 64 for the multiview-indirect patcher). If the next IB is graphics, nothing
+       * resets it — DRAW_INDIRECT's VGT fetch then interacts with a non-zero stop-count
+       * seeded by compute rather than by the indirect payload. 5a (popcount=1 bypass) never
+       * runs a compute IB so VGT_NUM_INDICES stays at reset-0 and DRAW_INDIRECT works; 5b
+       * (compute patcher ON) leaks 64 into the graphics IB and all layers render pure zero.
+       */
+      *packet++ = PKT3(PKT3_SET_CONFIG_REG, 1, 0);
+      *packet++ = TERAKAN_CONFIG_REG_OFFSET(R_008970_VGT_NUM_INDICES);
+      *packet++ = 0;
+
+      /* Full compute-LS-pipeline scrub. `terakan_hw_state_draw_emit_sq_pgm_cs` writes these
+       * five CONTEXT/CONFIG registers from the compute patcher (see
+       * `terakan_hw_state.c:324`), and seq=1 ib-dump on 5b viewMask=15 shows the leaked
+       * values: SQ_PGM_START_LS=<compute shader VA>, SQ_PGM_RESOURCES_LS=0x00200209
+       * (NUM_GPRS=9, STACK_SIZE=32), SPI_COMPUTE_NUM_THREAD_X/Y/Z=64/1/1,
+       * VGT_COMPUTE_THREAD_GROUP_SIZE=64. Even with VGT_SHADER_STAGES_EN=0 and
+       * SQ_LDS_ALLOC/SQ_PGM_RESOURCES_2_LS already zeroed above/below, the LS stage still
+       * claims GPR/stack from the global SPI pool and the CS-side workgroup-geometry regs
+       * still hold compute values. Resetting SQ_PGM_RESOURCES_LS alone did not unblock 5b
+       * (ring 0 stall, fence gap 0x73F/0x744, 2026-12-01 20:23:41). Scrub as a cluster since
+       * one-at-a-time elimination risks a kernel reset per iteration.
+       */
+      *packet++ = PKT3(PKT3_SET_CONTEXT_REG, 1, 0);
+      *packet++ = TERAKAN_CONTEXT_REG_OFFSET(R_0288D4_SQ_PGM_RESOURCES_LS);
+      *packet++ = 0;
+
+      *packet++ = PKT3(PKT3_SET_CONTEXT_REG, 3, 0);
+      *packet++ = TERAKAN_CONTEXT_REG_OFFSET(R_0286EC_SPI_COMPUTE_NUM_THREAD_X);
+      *packet++ = 0; /* SPI_COMPUTE_NUM_THREAD_X */
+      *packet++ = 0; /* SPI_COMPUTE_NUM_THREAD_Y */
+      *packet++ = 0; /* SPI_COMPUTE_NUM_THREAD_Z */
+
+      *packet++ = PKT3(PKT3_SET_CONFIG_REG, 1, 0);
+      *packet++ = TERAKAN_CONFIG_REG_OFFSET(R_0089AC_VGT_COMPUTE_THREAD_GROUP_SIZE);
+      *packet++ = 0;
+      terakan_gfx_command_writer_emit_done(command_writer, packet);
+   }
+
+   /* TERAKAN_DEBUG_FORCE_SQ_PGM_RESOURCES_2_RESET: zero the unused-stage SQ_PGM_RESOURCES_2
+    * context regs (GS/ES/HS/LS) + SQ_PGM_RESOURCES_FS at the top of every graphics IB. Mirrors
+    * r600 `evergreen_init_atom_start_cs` (`evergreen_state.c:3270-3275`).
+    *
+    * Compute patcher runs in LS and writes R_0288D8_SQ_PGM_RESOURCES_2_LS with compute-weighted
+    * dynamic-GPR/thread/LDS splits via `terakan_hw_state_draw_emit_sq_pgm_cs`
+    * (`terakan_hw_state.c:327`). That's a CONTEXT reg — it survives the compute→graphics IB
+    * boundary. Graphics IB flips VGT_SHADER_STAGES_EN=0 but leaves LS claiming the full LDS
+    * budget; VGT/SPI then refuses to launch VS waves for `DRAW_INDIRECT` and ring 0 stalls.
+    * 5a (popcount=1 bypass, no compute IB) passes; 5b (popcount=4, patcher-ON) stalls here.
+    * See `project_5b_multiview_graphics_bug.md` / `project_5b_register_diff_findings.md`.
+    */
+   if (!command_writer->is_compute_active &&
+       unlikely(getenv("TERAKAN_DEBUG_FORCE_SQ_PGM_RESOURCES_2_RESET") != NULL)) {
+      /* 5 × (2 dw header + 1 dw value) = 15 dw. Addresses are non-contiguous so each gets its
+       * own SET_CONTEXT_REG packet, matching r600's five separate `r600_store_context_reg`
+       * calls.
+       */
+      packet = terakan_gfx_command_writer_emit(command_writer, 5 * 3, false);
+      if (unlikely(packet == NULL)) {
+         return;
+      }
+      *packet++ = PKT3(PKT3_SET_CONTEXT_REG, 1, 0);
+      *packet++ = TERAKAN_CONTEXT_REG_OFFSET(R_02887C_SQ_PGM_RESOURCES_2_GS);
+      *packet++ = 0;
+      *packet++ = PKT3(PKT3_SET_CONTEXT_REG, 1, 0);
+      *packet++ = TERAKAN_CONTEXT_REG_OFFSET(R_028894_SQ_PGM_RESOURCES_2_ES);
+      *packet++ = 0;
+      *packet++ = PKT3(PKT3_SET_CONTEXT_REG, 1, 0);
+      *packet++ = TERAKAN_CONTEXT_REG_OFFSET(R_0288A8_SQ_PGM_RESOURCES_FS);
+      *packet++ = 0;
+      *packet++ = PKT3(PKT3_SET_CONTEXT_REG, 1, 0);
+      *packet++ = TERAKAN_CONTEXT_REG_OFFSET(R_0288C0_SQ_PGM_RESOURCES_2_HS);
+      *packet++ = 0;
+      *packet++ = PKT3(PKT3_SET_CONTEXT_REG, 1, 0);
+      *packet++ = TERAKAN_CONTEXT_REG_OFFSET(R_0288D8_SQ_PGM_RESOURCES_2_LS);
+      *packet++ = 0;
+      terakan_gfx_command_writer_emit_done(command_writer, packet);
+   }
 
    if (is_r9xx) {
       /* R9xx-only one-time context registers — same write-once-at-init pattern as the
@@ -1031,31 +1324,104 @@ terakan_gfx_command_writer_emit_preamble(struct terakan_gfx_command_writer * con
     * Mirrors `evergreen_compute.c:688-696` (VGT_GS_MODE, VGT_SHADER_STAGES_EN,
     * SPI_COMPUTE_INPUT_CNTL) and `evergreen_compute.c:245-248` (VGT_COMPUTE_START_X/Y/Z zeroed —
     * VK 1.0 has no `vkCmdDispatchBase` to drive non-zero base-workgroup offsets).
+    *
+    * Also invalidate DB_Z_INFO / DB_STENCIL_INFO here. The DRM Radeon CS parser
+    * (`evergreen_cs_track_init`) resets its per-submission tracker to 0xFFFFFFFF defaults — which
+    * decode to a bound stencil surface (`FORMAT = STENCIL_8`) with `ARRAY_MODE = 15` — and runs
+    * `evergreen_cs_track_check` at every `PKT3_DISPATCH_DIRECT`. Compute IBs don't touch DB state,
+    * and `new_indirect_buffer` skips `emit_all_state` for compute (would otherwise pollute the IB
+    * with graphics PA/CB/DB register writes and hang the ring), so the tracker never observes a
+    * real DB_Z_INFO/DB_STENCIL_INFO write and rejects the dispatch with
+    * `evergreen_surface_value_conv_check:336 stencil invalid array mode 15`. Emitting
+    * `FORMAT = INVALID` for both registers short-circuits the kernel's DB validation gate
+    * (`G_028044_FORMAT(track->db_s_info) != V_028044_STENCIL_INVALID && ...`).
     */
    if (command_writer->is_compute_active) {
-      packet = terakan_gfx_command_writer_emit(command_writer, 2 + 1 + 2 + 1 + 2 + 1 + 2 + 3, false);
+      packet = terakan_gfx_command_writer_emit(
+         command_writer, 2 + 1 + 2 + 1 + 2 + 1 + 2 + 3 + 2 + 2 + 2 + 1 + 2 + 1, false);
       if (unlikely(packet == NULL)) {
          return;
       }
-      *packet++ = PKT3(PKT3_SET_CONTEXT_REG, 1, 0);
+      *packet++ = PKT3(PKT3_SET_CONTEXT_REG, 1, 0) | TERAKAN_PKT3_SHADER_TYPE_CS;
       *packet++ = TERAKAN_CONTEXT_REG_OFFSET(R_028A40_VGT_GS_MODE);
       *packet++ = S_028A40_COMPUTE_MODE(1) | S_028A40_PARTIAL_THD_AT_EOI(1);
 
-      *packet++ = PKT3(PKT3_SET_CONTEXT_REG, 1, 0);
+      *packet++ = PKT3(PKT3_SET_CONTEXT_REG, 1, 0) | TERAKAN_PKT3_SHADER_TYPE_CS;
       *packet++ = TERAKAN_CONTEXT_REG_OFFSET(R_028B54_VGT_SHADER_STAGES_EN);
       *packet++ = 2 /* CS_ON */;
 
-      *packet++ = PKT3(PKT3_SET_CONTEXT_REG, 1, 0);
+      *packet++ = PKT3(PKT3_SET_CONTEXT_REG, 1, 0) | TERAKAN_PKT3_SHADER_TYPE_CS;
       *packet++ = TERAKAN_CONTEXT_REG_OFFSET(R_0286E8_SPI_COMPUTE_INPUT_CNTL);
       *packet++ = S_0286E8_TID_IN_GROUP_ENA(1) | S_0286E8_TGID_ENA(1) |
                   S_0286E8_DISABLE_INDEX_PACK(1);
 
-      *packet++ = PKT3(PKT3_SET_CONFIG_REG, 3, 0);
+      *packet++ = PKT3(PKT3_SET_CONFIG_REG, 3, 0) | TERAKAN_PKT3_SHADER_TYPE_CS;
       *packet++ = TERAKAN_CONFIG_REG_OFFSET(R_00899C_VGT_COMPUTE_START_X);
       *packet++ = 0;
       *packet++ = 0;
       *packet++ = 0;
 
+      *packet++ = PKT3(PKT3_SET_CONTEXT_REG, 2, 0) | TERAKAN_PKT3_SHADER_TYPE_CS;
+      *packet++ = TERAKAN_CONTEXT_REG_OFFSET(R_028040_DB_Z_INFO);
+      *packet++ = S_028040_FORMAT(V_028040_Z_INVALID);
+      *packet++ = S_028044_FORMAT(V_028044_STENCIL_INVALID);
+
+      /* Force VGT_PRIMITIVE_TYPE = POINTLIST for compute. Per r600's
+       * `evergreen_init_atom_start_compute_cs` (`evergreen_compute.c:610-611`):
+       * "The primitive type always needs to be POINTLIST for compute." When the
+       * multiview-indirect patcher fires inside an active render pass, the graphics
+       * pipeline has already programmed VGT_PRIMITIVE_TYPE to TRIANGLE_LIST (or
+       * whatever the app's bound pipeline uses). `PKT3_DISPATCH_DIRECT` still goes
+       * through the VGT frontend on Evergreen, and in a non-POINTLIST state the VGT
+       * stalls the ring waiting for additional vertices per primitive that the
+       * dispatch never supplies. This is a config register, so the write persists
+       * across the IB boundary into the following graphics IB; `emit_all_state`
+       * re-emits the graphics-side VGT_PRIMITIVE_TYPE on return to graphics (it is
+       * in `state_ever_written` whenever the pipeline bound an input assembly).
+       */
+      *packet++ = PKT3(PKT3_SET_CONFIG_REG, 1, 0) | TERAKAN_PKT3_SHADER_TYPE_CS;
+      *packet++ = TERAKAN_CONFIG_REG_OFFSET(R_008958_VGT_PRIMITIVE_TYPE);
+      *packet++ = S_008958_PRIM_TYPE(V_008958_DI_PT_POINTLIST);
+
+      /* Initialize SQ_LOOP_CONST_0 slot 160 (the compute-reserved loop-const slot).
+       * Mirrors `evergreen_compute.c:712`. The HW LOOP_* control-flow instructions emitted
+       * by the SFN backend for `nir_push_loop` (see `terakan_meta_compute_multiview_indirect.c`)
+       * consult this register every iteration to decide when to force-exit; its value packs
+       * {init=0, increment=1, max=0xFFF}. Leaving it uninitialized is a load-bearing bug on
+       * this path: garbage max → HW never exits the loop → ring 0 stall; max=0 → HW exits
+       * before the shader's first break check → the patcher writes nothing to scratch and
+       * the subsequent DRAW_INDIRECT reads zero draws. Matches r600's rationale at
+       * `evergreen_compute.c:698-711`.
+       */
+      *packet++ = PKT3(PKT3_SET_LOOP_CONST, 1, 0) | TERAKAN_PKT3_SHADER_TYPE_CS;
+      *packet++ = TERAKAN_LOOP_CONST_OFFSET(R_03A200_SQ_LOOP_CONST_0 + (160 * 4));
+      *packet++ = 0x1000FFF;
+
+      terakan_gfx_command_writer_emit_done(command_writer, packet);
+
+      /* Override the graphics-weighted SQ_THREAD/STACK/LDS_RESOURCE_MGMT registers written above
+       * with r600-style compute-weighted splits. For compute on Evergreen/Sumo, compute runs on
+       * the LS stage; the graphics preamble allocates only ~24 LS threads for an R8xx Sumo —
+       * insufficient for a 64-thread workgroup. r600's evergreen_init_atom_start_compute_cs picks
+       * NUM_LS_THREADS=128 and NUM_LS_STACK_ENTRIES=256 for Sumo and routes all LDS to LS.
+       * Without this override SPI cannot launch the 64-wide workgroup → zero waves run → scratch
+       * stays DEADBEEF → subsequent DRAW_INDIRECT reads stale args.
+       */
+      packet = terakan_gfx_command_writer_emit(command_writer, 2 + 5 + 2 + 1, false);
+      if (unlikely(packet == NULL)) {
+         return;
+      }
+      *packet++ = PKT3(PKT3_SET_CONFIG_REG, 5, 0) | TERAKAN_PKT3_SHADER_TYPE_CS;
+      *packet++ = TERAKAN_CONFIG_REG_OFFSET(R_008C18_SQ_THREAD_RESOURCE_MGMT_1);
+      *packet++ = 0;
+      *packet++ = S_008C1C_NUM_LS_THREADS(128);
+      *packet++ = 0;
+      *packet++ = 0;
+      *packet++ = S_008C28_NUM_LS_STACK_ENTRIES(256);
+      *packet++ = PKT3(PKT3_SET_CONFIG_REG, 1, 0) | TERAKAN_PKT3_SHADER_TYPE_CS;
+      *packet++ = TERAKAN_CONFIG_REG_OFFSET(R_008E2C_SQ_LDS_RESOURCE_MGMT);
+      *packet++ = S_008E2C_NUM_PS_LDS(0) |
+                  S_008E2C_NUM_LS_LDS(TERAKAN_LIMITS_HW_LDS_SIMD_DWORD_COUNT);
       terakan_gfx_command_writer_emit_done(command_writer, packet);
    }
 }
@@ -1077,6 +1443,20 @@ terakan_gfx_command_writer_new_indirect_buffer(
                                      terakan_gfx_command_writer_device(command_writer)
                                         ->command_buffer_submission_size_gfx.bo_references);
 
+   /* Move a queued pre-submit scratch probe onto the freshly opened IB. The probe was queued
+    * by `terakan_debug_attach_scratch_probe` during a prior dispatch (on the IB that just
+    * closed); attaching it here is how the graphics-side pre-submit dump gets registered.
+    */
+   if (command_writer->pending_pre_submit_scratch_probe_count > 0u) {
+      uint8_t const pending_count = command_writer->pending_pre_submit_scratch_probe_count;
+      for (uint8_t probe_i = 0; probe_i < pending_count; ++probe_i) {
+         command_writer->indirect_buffer->pre_submit_scratch_probes[probe_i] =
+            command_writer->pending_pre_submit_scratch_probes[probe_i];
+      }
+      command_writer->indirect_buffer->pre_submit_scratch_probe_count = pending_count;
+      command_writer->pending_pre_submit_scratch_probe_count = 0u;
+   }
+
    command_writer->is_beginning_indirect_buffer = true;
 
    terakan_gfx_command_writer_emit_preamble(command_writer);
@@ -1094,7 +1474,19 @@ terakan_gfx_command_writer_new_indirect_buffer(
    terakan_hw_state_draw_indirect_buffer_begun_and_sq_resources_cleared(
       &command_writer->hw_state_draw);
 
-   bool const emit_all_state = command_writer->indirect_buffer_ever_begun;
+   /* Skip emit_all when opening a compute IB. state_ever_written tracks a superset
+    * dominated by graphics items (PA_*, DB_*, CB_TARGET_MASK, CB_COLOR#0 graphics-RT
+    * descriptor, SQ_PGM_VS/PS, vertex buffers, viewport/scissor); re-emitting those
+    * between the compute preamble's `VGT_SHADER_STAGES_EN = CS_ON` write and the
+    * caller's `PKT3_DISPATCH_DIRECT` hangs the ring on this Sumo APU — the same CB /
+    * display-controller hazard the multiview-indirect patcher already warns about
+    * for stale CB_COLOR#1 descriptors (`terakan_meta_compute_multiview_indirect.c`
+    * step 4a). Every compute entry point re-binds its own SQ_PGM_CS / kcache /
+    * resources / CB_COLOR#1 via `state_modified`, which the caller's
+    * `emit_modified` drains next, so skipping `emit_all` loses nothing here.
+    */
+   bool const emit_all_state =
+      command_writer->indirect_buffer_ever_begun && !command_writer->is_compute_active;
    if (emit_all_state) {
       /* Re-emit the state from the previous indirect buffer. */
       terakan_hw_state_draw_emit_all(command_writer);
@@ -1361,6 +1753,8 @@ terakan_BeginCommandBuffer(VkCommandBuffer const commandBuffer,
 #endif
 
    gfx_command_writer->pending_barrier_actions = 0;
+
+   gfx_command_writer->pending_pre_submit_scratch_probe_count = 0u;
 
    gfx_command_writer->post_buffer_copy_write_barrier_actions = 0;
    gfx_command_writer->post_color_image_copy_write_barrier_actions = 0;

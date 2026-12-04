@@ -132,12 +132,18 @@ terakan_CreateComputePipelines(VkDevice const deviceHandle,
    for (pipeline_index = 0; pipeline_index < createInfoCount; ++pipeline_index) {
       struct terakan_pipeline_compute * pipeline = NULL;
       VkComputePipelineCreateInfo const * const create_info = &pCreateInfos[pipeline_index];
-      VkResult const pipeline_result =
-         terakan_pipeline_compute_create(device, create_info, pAllocator, &pipeline);
+      VkPipelineCreateFlags2KHR const create_flags =
+         terakan_pipeline_create_flags(create_info->flags, create_info->pNext);
+      VkResult pipeline_result;
+      if (create_flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) {
+         pipeline_result = VK_PIPELINE_COMPILE_REQUIRED;
+      } else {
+         pipeline_result =
+            terakan_pipeline_compute_create(device, create_info, pAllocator, &pipeline);
+      }
       if (pipeline_result != VK_SUCCESS) {
          result = pipeline_result;
-         if (terakan_pipeline_create_flags(create_info->flags, create_info->pNext) &
-             VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR) {
+         if (create_flags & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR) {
             break;
          }
          pPipelines[pipeline_index] = VK_NULL_HANDLE;

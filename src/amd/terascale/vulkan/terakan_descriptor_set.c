@@ -35,6 +35,7 @@
 #include "util/compiler.h"
 #include "util/macros.h"
 #include "vk_alloc.h"
+#include "vk_descriptor_update_template.h"
 #include "vk_log.h"
 
 #include <assert.h>
@@ -275,6 +276,76 @@ terakan_UpdateDescriptorSets(UNUSED VkDevice const device, uint32_t const descri
    }
 }
 
+VKAPI_ATTR void VKAPI_CALL
+terakan_UpdateDescriptorSetWithTemplate(
+   VkDevice const deviceHandle, VkDescriptorSet const descriptorSet,
+   VkDescriptorUpdateTemplate const descriptorUpdateTemplate, void const * const pData)
+{
+   VK_FROM_HANDLE(vk_descriptor_update_template, template, descriptorUpdateTemplate);
+
+   for (uint32_t entry_index = 0; entry_index < template->entry_count; ++entry_index) {
+      struct vk_descriptor_template_entry const * const entry = &template->entries[entry_index];
+      char const * const entry_data = (char const *)pData + entry->offset;
+
+      /* The driver reads only the info-array field matching the descriptor type; set all three to
+       * the same pointer so the type-based switch in terakan_UpdateDescriptorSets dereferences the
+       * correct one. If the template's packing stride matches the natural array stride of the
+       * matching info struct, the whole array goes in one VkWriteDescriptorSet; otherwise each
+       * element needs its own write.
+       */
+      size_t native_stride;
+      switch (entry->type) {
+      case VK_DESCRIPTOR_TYPE_SAMPLER:
+      case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+      case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+      case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+      case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+         native_stride = sizeof(VkDescriptorImageInfo);
+         break;
+      case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+      case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+         native_stride = sizeof(VkBufferView);
+         break;
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+         native_stride = sizeof(VkDescriptorBufferInfo);
+         break;
+      default:
+         UNREACHABLE("Unsupported descriptor type in update template");
+      }
+
+      VkWriteDescriptorSet write = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = descriptorSet,
+         .dstBinding = entry->binding,
+         .descriptorType = entry->type,
+      };
+
+      if (entry->stride == native_stride) {
+         write.dstArrayElement = entry->array_element;
+         write.descriptorCount = entry->array_count;
+         write.pImageInfo = (VkDescriptorImageInfo const *)entry_data;
+         write.pBufferInfo = (VkDescriptorBufferInfo const *)entry_data;
+         write.pTexelBufferView = (VkBufferView const *)entry_data;
+         terakan_UpdateDescriptorSets(deviceHandle, 1, &write, 0, NULL);
+      } else {
+         write.descriptorCount = 1;
+         for (uint32_t array_element_index = 0; array_element_index < entry->array_count;
+              ++array_element_index) {
+            char const * const element_ptr =
+               entry_data + (size_t)array_element_index * entry->stride;
+            write.dstArrayElement = entry->array_element + array_element_index;
+            write.pImageInfo = (VkDescriptorImageInfo const *)element_ptr;
+            write.pBufferInfo = (VkDescriptorBufferInfo const *)element_ptr;
+            write.pTexelBufferView = (VkBufferView const *)element_ptr;
+            terakan_UpdateDescriptorSets(deviceHandle, 1, &write, 0, NULL);
+         }
+      }
+   }
+}
+
 static void
 terakan_descriptor_set_free_descriptors_and_finish(struct terakan_descriptor_pool * const pool,
                                                    uint32_t const set_index)
@@ -303,11 +374,15 @@ terakan_FreeDescriptorSets(UNUSED VkDevice const device, VkDescriptorPool const 
    struct terakan_descriptor_pool * const pool =
       terakan_descriptor_pool_from_handle(descriptorPool);
 
-   pool->sets_allocated -= descriptorSetCount;
-
    for (uint32_t array_set_index = 0; array_set_index < descriptorSetCount; ++array_set_index) {
       struct terakan_descriptor_set * const set =
          terakan_descriptor_set_from_handle(pDescriptorSets[array_set_index]);
+
+      if (set == NULL) {
+         continue;
+      }
+
+      pool->sets_allocated--;
 
       uint32_t const set_index = set - pool->sets;
       assert(set_index < pool->max_sets);

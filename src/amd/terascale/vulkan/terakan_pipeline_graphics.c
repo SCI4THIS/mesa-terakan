@@ -45,6 +45,7 @@
 #include "vk_enum_to_str.h"
 #include "vk_graphics_state.h"
 #include "vk_log.h"
+#include "vk_render_pass.h"
 #include "vk_util.h"
 
 #include <assert.h>
@@ -732,7 +733,7 @@ terakan_pipeline_graphics_vertex_input_init(struct terakan_pipeline_graphics * c
          if (result != VK_SUCCESS) {
             return vk_error(device, result);
          }
-         fs_state->program_va_shr8 = 0;
+         fs_state->program_va_shr8 = (uint32_t)(fs_state->program_bo->va >> 8);
          void * const fs_mapping = terakan_bo_map(fs_state->program_bo);
          if (fs_mapping == NULL) {
             terakan_bo_free(fs_state->program_bo, allocator);
@@ -1146,6 +1147,22 @@ terakan_pipeline_graphics_create(struct terakan_device * const device,
    struct terakan_pipeline_layout const * const pipeline_layout =
       terakan_pipeline_layout_from_handle(create_info->layout);
 
+   /* VK_KHR_multiview: capture the compile-time viewMask. `vk_get_pipeline_rendering_create_info`
+    * unifies the dynamic-rendering path (`VkPipelineRenderingCreateInfo` on `create_info->pNext`)
+    * with the legacy VkRenderPass path (viewMask from the referenced subpass of
+    * `create_info->renderPass`, synthesized by vk_runtime's render-pass emulation). Zero means
+    * non-multiview; the NIR pass then degenerates to a scrub of any stray `load_view_index`. See
+    * `terakan_nir_lower_multiview.c` for the lowering.
+    */
+   uint32_t pipeline_view_mask = 0;
+   {
+      VkPipelineRenderingCreateInfo const * const rendering_info =
+         vk_get_pipeline_rendering_create_info(create_info);
+      if (rendering_info != NULL) {
+         pipeline_view_mask = rendering_info->viewMask;
+      }
+   }
+
    pipeline->shader_stages = 0;
    for (uint32_t stage_info_index = 0; stage_info_index < create_info->stageCount;
         ++stage_info_index) {
@@ -1160,7 +1177,8 @@ terakan_pipeline_graphics_create(struct terakan_device * const device,
 
       nir_shader * nir =
          terakan_shader_spirv_to_nir(device, spirv_size_bytes, spirv, stage_index,
-                                     stage_info->pName, stage_info->pSpecializationInfo);
+                                     stage_info->pName, stage_info->pSpecializationInfo,
+                                     pipeline_view_mask);
       if (nir == NULL) {
          result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
          goto fail_shaders;
@@ -1271,12 +1289,18 @@ terakan_CreateGraphicsPipelines(VkDevice const deviceHandle, VkPipelineCache con
    for (pipeline_index = 0; pipeline_index < createInfoCount; ++pipeline_index) {
       struct terakan_pipeline_graphics * pipeline = NULL;
       VkGraphicsPipelineCreateInfo const * const create_info = &pCreateInfos[pipeline_index];
-      VkResult const pipeline_result =
-         terakan_pipeline_graphics_create(device, create_info, pAllocator, &pipeline);
+      VkPipelineCreateFlags2KHR const create_flags =
+         terakan_pipeline_create_flags(create_info->flags, create_info->pNext);
+      VkResult pipeline_result;
+      if (create_flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) {
+         pipeline_result = VK_PIPELINE_COMPILE_REQUIRED;
+      } else {
+         pipeline_result =
+            terakan_pipeline_graphics_create(device, create_info, pAllocator, &pipeline);
+      }
       if (pipeline_result != VK_SUCCESS) {
          result = pipeline_result;
-         if (terakan_pipeline_create_flags(create_info->flags, create_info->pNext) &
-             VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR) {
+         if (create_flags & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR) {
             break;
          }
          pPipelines[pipeline_index] = VK_NULL_HANDLE;

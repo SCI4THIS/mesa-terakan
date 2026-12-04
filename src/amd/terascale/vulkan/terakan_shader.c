@@ -58,7 +58,8 @@ nir_shader *
 terakan_shader_spirv_to_nir(struct terakan_device * const device, size_t const spirv_size_bytes,
                             uint32_t const * const spirv, mesa_shader_stage const stage,
                             char const * const entrypoint,
-                            VkSpecializationInfo const * const specialization_info)
+                            VkSpecializationInfo const * const specialization_info,
+                            uint32_t const view_mask)
 {
    struct terakan_physical_device const * const physical_device =
       terakan_device_physical_device(device);
@@ -66,14 +67,11 @@ terakan_shader_spirv_to_nir(struct terakan_device * const device, size_t const s
    static struct spirv_to_nir_options const spirv_options = {
       .environment = NIR_SPIRV_VULKAN,
 
-      /* group_non_uniform_subgroup_size stays 0 for Vulkan 1.0: subgroup properties
-       * (VkPhysicalDeviceSubgroupProperties.subgroupSize) are a 1.1 concept and this driver does
-       * not expose them. SPIR-V code that uses the SubgroupSize built-in would require advertising
-       * the Groups capability, which is also gated on 1.1 subgroup support. When 1.1 lands this
-       * should become 64 (the Evergreen pixel wavefront size) and the physical device must start
-       * reporting VkPhysicalDeviceSubgroupProperties.
+      /* Evergreen pixel wavefront size. nir_lower_subgroups (scheduled by SFN's
+       * r600_finalize_nir_common) uses this to specialize GL_KHR_shader_subgroup lowering;
+       * matches the subgroupSize reported in VkPhysicalDeviceSubgroupProperties.
        */
-      .group_non_uniform_subgroup_size = 0,
+      .group_non_uniform_subgroup_size = 64,
 
       /* spirv_to_nir_options.capabilities is overwritten by vk_spirv_to_nir with the result of
        * vk_physical_device_get_spirv_capabilities(), which derives the set from the advertised
@@ -112,6 +110,21 @@ terakan_shader_spirv_to_nir(struct terakan_device * const device, size_t const s
       NIR_PASS(_, nir, nir_lower_sysvals_to_varyings, &lower_sysvals_to_varyings_options);
    }
 
+   /* Lower system values early so the intrinsic form (load_view_index, load_instance_id, ...) is
+    * available for the multiview pass below to match on. This runs before IO var assignment and
+    * `nir_lower_io_vars_to_temporaries` so the new VARYING_SLOT_LAYER / VARYING_SLOT_VIEW_INDEX
+    * outputs the multiview pass creates get `driver_location` assigned and are converted into the
+    * single-export temporary-write form alongside the rest of the shader's outputs.
+    */
+   NIR_PASS(_, nir, nir_lower_system_values);
+
+   /* Multiview lowering: rewrite load_view_index / load_instance_id and emit the per-view
+    * VARYING_SLOT_LAYER + VARYING_SLOT_VIEW_INDEX outputs for view_mask != 0. For `view_mask == 0`
+    * (non-multiview pipelines, and all compute) this scrubs any stray load_view_index so SFN never
+    * sees an intrinsic it doesn't handle.
+    */
+   NIR_PASS(_, nir, terakan_nir_lower_multiview, view_mask);
+
    /* Assign meanings and indices to variables in cases that don't depend on the actual executable
     * code once all variables are set up (including via nir_lower_sysvals_to_varyings).
     */
@@ -143,9 +156,9 @@ terakan_shader_spirv_to_nir(struct terakan_device * const device, size_t const s
       nir_lower_io_vars_to_temporaries(nir, nir_shader_get_entrypoint(nir), io_temp_modes);
    }
 
-   /* Lower interface and binding derefs. */
-
-   NIR_PASS(_, nir, nir_lower_system_values);
+   /* Lower interface and binding derefs. `nir_lower_system_values` was moved up — see the
+    * multiview-pass placement comment above.
+    */
 
    if (nir->info.stage == MESA_SHADER_COMPUTE) {
       /* NULL options: VK 1.0 does not expose `vkCmdDispatchBase` in core (1.1+ / device-group),

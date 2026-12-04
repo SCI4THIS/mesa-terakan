@@ -1047,33 +1047,6 @@ terakan_CmdCopyImageToBuffer2(VkCommandBuffer const commandBuffer,
       int32_t const image_offset_x_minus_buffer_offset =
          rect.offset.x - (int32_t)buffer_uav_alignment_offset_elements;
 
-      if (constants[TERAKAN_META_COPY_BUFFER_IMAGE_CONST_IMAGE_OFFSET_X_MINUS_BUFFER_OFFSET] !=
-             (uint32_t)image_offset_x_minus_buffer_offset ||
-          constants[TERAKAN_META_COPY_BUFFER_IMAGE_CONST_IMAGE_OFFSET_Y] !=
-             (uint32_t)rect.offset.y ||
-          constants[TERAKAN_META_COPY_BUFFER_IMAGE_CONST_BUFFER_Y_PITCH] != buffer_y_pitch ||
-          constants[TERAKAN_META_COPY_BUFFER_IMAGE_CONST_BUFFER_Z_PITCH] != buffer_z_pitch) {
-         constants_bo = NULL;
-         constants[TERAKAN_META_COPY_BUFFER_IMAGE_CONST_IMAGE_OFFSET_X_MINUS_BUFFER_OFFSET] =
-            (uint32_t)image_offset_x_minus_buffer_offset;
-         constants[TERAKAN_META_COPY_BUFFER_IMAGE_CONST_IMAGE_OFFSET_Y] = (uint32_t)rect.offset.y;
-         constants[TERAKAN_META_COPY_BUFFER_IMAGE_CONST_BUFFER_Y_PITCH] = buffer_y_pitch;
-         constants[TERAKAN_META_COPY_BUFFER_IMAGE_CONST_BUFFER_Z_PITCH] = buffer_z_pitch;
-      }
-      if (constants_bo == NULL) {
-         void * const constants_mapping = terakan_push_buffer_allocate_kcache(
-            command_writer->base.command_buffer, sizeof(constants), &constants_bo,
-            &constants_va_lines);
-         if (unlikely(constants_mapping == NULL)) {
-            return;
-         }
-         memcpy(constants_mapping, constants, sizeof(constants));
-         terakan_hw_state_draw_set_sq_kcache_fs(
-            &command_writer->hw_state_draw, TERAKAN_KCACHE_BUFFER_PUSH_CONSTANTS,
-            DIV_ROUND_UP(sizeof(constants), TERAKAN_KCACHE_HW_LINE_BYTES), constants_bo,
-            constants_va_lines);
-      }
-
       image_descriptor_create_info.view_format =
          terakan_meta_transfer_image_block_format_info(region_bytes_per_block);
 
@@ -1088,18 +1061,70 @@ terakan_CmdCopyImageToBuffer2(VkCommandBuffer const commandBuffer,
       terakan_hw_state_draw_set_cb_color(&command_writer->hw_state_draw, 0, buffer->bo, &buffer_uav,
                                          NULL, true);
 
-      uint32_t image_resource[8];
-      VkComponentMapping const identity_component_mapping = {};
-      if (unlikely(!terakan_image_create_resource_descriptor(
-             &image_descriptor_create_info, &identity_component_mapping, image_resource))) {
-         assert(!"Invalid image descriptor create info");
-         return;
-      }
-      terakan_hw_state_draw_set_sq_resource_fs(
-         &command_writer->hw_state_draw, TERAKAN_RESOURCE_RANGE_SHADER_CONSTANT_ARRAYS_OR_META,
-         image->bo, image_resource);
+      /* Multi-instance PKT3_DRAW_INDEX to a buffer UAV hangs ring 0 on Sumo
+       * (Evergreen / DRM Radeon 2.50.0) — instance-broadcast writes through the
+       * buffer-RAT path never retire, and the CTS readback that follows a
+       * multi-layer multiview pass times out with VK_ERROR_DEVICE_LOST. The
+       * color-attachment multi-instance path (clears/blits/resolves) is
+       * unaffected; the hang is specific to CB_COLOR0 bound as a buffer UAV.
+       *
+       * Workaround: emit one single-instance draw per source layer, shifting
+       * the push-constant IMAGE_OFFSET_X_MINUS_BUFFER_OFFSET by
+       * -buffer_z_pitch * layer_offset so the shader's
+       * `+ buffer_z_pitch * gl_InstanceIndex` term (now 0) is compensated on
+       * the CPU side. The source texture descriptor's base_array_layer is
+       * bumped to redirect the TEX fetch at R0.Z=0 to the correct slice.
+       */
+      uint32_t const region_layer_count = image_descriptor_create_info.layer_count;
+      uint32_t const region_base_array_layer = image_descriptor_create_info.base_array_layer;
+      image_descriptor_create_info.layer_count = 1;
 
-      terakan_meta_emit_rect_3_vertices_draw(command_writer, &rect,
-                                             image_descriptor_create_info.layer_count);
+      for (uint32_t layer_offset = 0; layer_offset < region_layer_count; ++layer_offset) {
+         int32_t const layer_image_offset_x_minus_buffer_offset =
+            image_offset_x_minus_buffer_offset -
+            (int32_t)buffer_z_pitch * (int32_t)layer_offset;
+
+         if (constants[TERAKAN_META_COPY_BUFFER_IMAGE_CONST_IMAGE_OFFSET_X_MINUS_BUFFER_OFFSET] !=
+                (uint32_t)layer_image_offset_x_minus_buffer_offset ||
+             constants[TERAKAN_META_COPY_BUFFER_IMAGE_CONST_IMAGE_OFFSET_Y] !=
+                (uint32_t)rect.offset.y ||
+             constants[TERAKAN_META_COPY_BUFFER_IMAGE_CONST_BUFFER_Y_PITCH] != buffer_y_pitch ||
+             constants[TERAKAN_META_COPY_BUFFER_IMAGE_CONST_BUFFER_Z_PITCH] != buffer_z_pitch) {
+            constants_bo = NULL;
+            constants[TERAKAN_META_COPY_BUFFER_IMAGE_CONST_IMAGE_OFFSET_X_MINUS_BUFFER_OFFSET] =
+               (uint32_t)layer_image_offset_x_minus_buffer_offset;
+            constants[TERAKAN_META_COPY_BUFFER_IMAGE_CONST_IMAGE_OFFSET_Y] = (uint32_t)rect.offset.y;
+            constants[TERAKAN_META_COPY_BUFFER_IMAGE_CONST_BUFFER_Y_PITCH] = buffer_y_pitch;
+            constants[TERAKAN_META_COPY_BUFFER_IMAGE_CONST_BUFFER_Z_PITCH] = buffer_z_pitch;
+         }
+         if (constants_bo == NULL) {
+            void * const constants_mapping = terakan_push_buffer_allocate_kcache(
+               command_writer->base.command_buffer, sizeof(constants), &constants_bo,
+               &constants_va_lines);
+            if (unlikely(constants_mapping == NULL)) {
+               return;
+            }
+            memcpy(constants_mapping, constants, sizeof(constants));
+            terakan_hw_state_draw_set_sq_kcache_fs(
+               &command_writer->hw_state_draw, TERAKAN_KCACHE_BUFFER_PUSH_CONSTANTS,
+               DIV_ROUND_UP(sizeof(constants), TERAKAN_KCACHE_HW_LINE_BYTES), constants_bo,
+               constants_va_lines);
+         }
+
+         image_descriptor_create_info.base_array_layer = region_base_array_layer + layer_offset;
+
+         uint32_t image_resource[8];
+         VkComponentMapping const identity_component_mapping = {};
+         if (unlikely(!terakan_image_create_resource_descriptor(
+                &image_descriptor_create_info, &identity_component_mapping, image_resource))) {
+            assert(!"Invalid image descriptor create info");
+            return;
+         }
+         terakan_hw_state_draw_set_sq_resource_fs(
+            &command_writer->hw_state_draw, TERAKAN_RESOURCE_RANGE_SHADER_CONSTANT_ARRAYS_OR_META,
+            image->bo, image_resource);
+
+         terakan_meta_emit_rect_3_vertices_draw(command_writer, &rect, 1);
+      }
    }
 }

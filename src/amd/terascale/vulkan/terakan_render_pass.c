@@ -28,8 +28,10 @@
 #include "terakan_state.h"
 
 #include "amd/terascale/common/terascale_format.h"
+#include "util/bitscan.h"
 #include "util/macros.h"
 
+#include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -40,6 +42,12 @@ terakan_CmdBeginRendering(VkCommandBuffer const commandBuffer,
 {
    struct terakan_state_draw * const state =
       &terakan_command_buffer_from_handle(commandBuffer)->command_writer.gfx->state_draw;
+
+   /* Capture viewMask for the active render pass. See `view_mask` in terakan_state.h for how the
+    * draw-side instance multiply and SFN view-index lowering consume this. A zero viewMask (the
+    * common non-multiview case) disables the multiview code path.
+    */
+   state->view_mask = pRenderingInfo->viewMask;
 
    uint32_t clear_attachment_count = 0;
    VkClearAttachment clear_attachments[TERAKAN_COLOR_HW_RTV_COUNT + 1];
@@ -132,13 +140,32 @@ terakan_CmdBeginRendering(VkCommandBuffer const commandBuffer,
    }
 
    if (!(pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT) && clear_attachment_count != 0) {
-      VkClearRect const clear_rect = {
-         .rect = pRenderingInfo->renderArea,
-         .baseArrayLayer = 0,
-         .layerCount = pRenderingInfo->layerCount,
-      };
-      terakan_CmdClearAttachments(commandBuffer, clear_attachment_count, clear_attachments, 1,
-                                  &clear_rect);
+      /* For multiview, `pRenderingInfo->layerCount` is 1 per spec while viewMask selects the actual
+       * layers written by the pass. Expand to one clear rect per set bit so every live layer is
+       * cleared; otherwise the layers not covered by rect #0 keep their previous BO contents and
+       * the view-display pass samples uninitialized memory. Bounded by `maxMultiviewViewCount` (6)
+       * in `terakan_physical_device.c`.
+       */
+      VkClearRect clear_rects[6];
+      uint32_t clear_rect_count = 0;
+      if (pRenderingInfo->viewMask != 0) {
+         u_foreach_bit (view, pRenderingInfo->viewMask) {
+            assert(clear_rect_count < ARRAY_SIZE(clear_rects));
+            clear_rects[clear_rect_count++] = (VkClearRect){
+               .rect = pRenderingInfo->renderArea,
+               .baseArrayLayer = (uint32_t)view,
+               .layerCount = 1,
+            };
+         }
+      } else {
+         clear_rects[clear_rect_count++] = (VkClearRect){
+            .rect = pRenderingInfo->renderArea,
+            .baseArrayLayer = 0,
+            .layerCount = pRenderingInfo->layerCount,
+         };
+      }
+      terakan_CmdClearAttachments(commandBuffer, clear_attachment_count, clear_attachments,
+                                  clear_rect_count, clear_rects);
    }
 }
 

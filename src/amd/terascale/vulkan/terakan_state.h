@@ -148,6 +148,16 @@ struct terakan_state_draw {
    /* Configuration of state setting commands themselves. */
    bool cmd_set_depth_clamp_enable_sets_depth_clip_enable;
 
+   /* VK_KHR_multiview viewMask captured from VkRenderingInfo at CmdBeginRendering, cleared on
+    * CmdEndRendering. Zero means multiview is not active for the current render pass. When non-zero,
+    * CmdDraw* must multiply instanceCount by popcount(view_mask) and the shader must receive a
+    * sysval (or push-constant equivalent) so SFN can replace nir_intrinsic_load_view_index with
+    * nth_set_bit(view_mask, instance_id % popcount) and nir_intrinsic_load_instance_id with
+    * instance_id / popcount. The draw-side multiply and SFN lowering are the follow-up chunks of
+    * task #28 of active-vulkan-1.1.md; this field is the shared storage both will read from.
+    */
+   uint32_t view_mask;
+
    /* TERAKAN_STATE_DRAW_INDEX_VGT_INDEX_TYPE */
    uint32_t vgt_index_type;
 

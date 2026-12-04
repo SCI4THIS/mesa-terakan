@@ -12,6 +12,8 @@
 #include "sfn_instr_alugroup.h"
 #include "sfn_instr_export.h"
 
+#include <cstdio>
+
 namespace r600 {
 
 uint32_t
@@ -86,6 +88,12 @@ VertexExportForFs::do_store_output(const store_loc& store_info, nir_intrinsic_in
    case VARYING_SLOT_LAYER: {
       m_out_misc_write = 1;
       m_vs_out_layer = 1;
+      /* TERAKAN_INSTR: cross-check that a VARYING_SLOT_LAYER store reaches SFN's export
+       * emission — matches the multiview-lowering probe in terakan_nir_lower_multiview.c. */
+      fprintf(stderr,
+              "TERAKAN_INSTR[sfn_vs]: VARYING_SLOT_LAYER store seen; "
+              "m_out_misc_write=%d m_vs_out_layer=%d\n",
+              m_out_misc_write, m_vs_out_layer);
       std::array<uint8_t, 4> swz = {7, 7, 0, 7};
       return emit_varying_pos(store_info, intr, &swz) &&
              emit_varying_param(store_info, intr);
@@ -223,8 +231,67 @@ VertexExportForFs::emit_varying_pos(const store_loc& store_info,
       m_out_viewport = true;
       export_slot = 1;
       break;
-   case VARYING_SLOT_POS:
+   case VARYING_SLOT_POS: {
+      /* TERAKAN_DEBUG_FORCE_VS_POS_NDC_QUAD: replace the VS gl_Position source
+       * with per-vertex NDC quad corners computed from vertex_id. Diagnostic
+       * probe for multiview blanking — distinguishes app-side VS output (clip-
+       * rejected positions, NaN/zero-W) from downstream rasterizer/clip/cull
+       * state. For a TRIANGLE_STRIP of 4 vertices the probe emits:
+       *   vid 0: (-1, -1, 0.5, 1)   vid 1: ( 1, -1, 0.5, 1)
+       *   vid 2: (-1,  1, 0.5, 1)   vid 3: ( 1,  1, 0.5, 1)
+       * which fully covers NDC regardless of the app's vertex buffer. */
+      static const bool force_ndc_quad =
+         getenv("TERAKAN_DEBUG_FORCE_VS_POS_NDC_QUAD") != nullptr;
+      if (force_ndc_quad) {
+         auto& vf = m_parent->value_factory();
+         /* R0.x on Evergreen VS stage is vertex_id by hardware convention.
+          * Allocate a fresh pinned reference; duplicate pinned Registers at
+          * the same GPR describe the same hardware source and the RA tolerates
+          * them because all are pin_fully. */
+         auto vid = vf.allocate_pinned_register(0, 0);
+         /* INT_TO_FLT is trans-only on Evergreen, so two of them can't share a
+          * clause and the scheduler asserts. Use CNDE_INT (vector-any) to
+          * select between the raw IEEE-754 bit patterns of -1.0f and +1.0f
+          * instead — avoids trans-slot entirely. */
+         const uint32_t fminus1_bits = 0xBF800000;  /* -1.0f */
+         const uint32_t fplus1_bits  = 0x3F800000;  /* +1.0f */
+
+         auto bit0 = vf.temp_register();
+         m_parent->emit_instruction(
+            new AluInstr(op2_and_int, bit0, vid, vf.one_i(), AluInstr::write));
+         auto bit1 = vf.temp_register();
+         m_parent->emit_instruction(
+            new AluInstr(op2_and_int, bit1, vid, vf.literal(2), AluInstr::write));
+
+         /* Assemble (x, y, 0.5, 1.0) into a pin_group vec4 for the EXPORT. */
+         auto pos = vf.temp_vec4(pin_group, {0, 1, 2, 3});
+         /* pos.x = (bit0 == 0) ? -1.0 : +1.0  →  vid bit 0 selects column */
+         m_parent->emit_instruction(
+            new AluInstr(op3_cnde_int, pos[0], bit0,
+                         vf.literal(fminus1_bits),
+                         vf.literal(fplus1_bits),
+                         AluInstr::write));
+         /* pos.y = (bit1 == 0) ? -1.0 : +1.0  →  vid bit 1 selects row */
+         m_parent->emit_instruction(
+            new AluInstr(op3_cnde_int, pos[1], bit1,
+                         vf.literal(fminus1_bits),
+                         vf.literal(fplus1_bits),
+                         AluInstr::write));
+         m_parent->emit_instruction(
+            new AluInstr(op1_mov, pos[2],
+                         vf.inline_const(ALU_SRC_0_5, 0),
+                         AluInstr::write));
+         m_parent->emit_instruction(
+            new AluInstr(op1_mov, pos[3],
+                         vf.inline_const(ALU_SRC_1, 0),
+                         AluInstr::write));
+         value = pos;
+         fprintf(stderr,
+                 "TERAKAN_PROBE[sfn_vs]: forced gl_Position to NDC quad corners "
+                 "via vertex_id\n");
+      }
       break;
+   }
    case VARYING_SLOT_CLIP_DIST0:
    case VARYING_SLOT_CLIP_DIST1:
       m_cc_dist_mask |= write_mask

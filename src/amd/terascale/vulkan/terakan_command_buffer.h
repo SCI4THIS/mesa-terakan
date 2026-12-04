@@ -54,6 +54,13 @@ extern "C" {
 #define TERAKAN_CONFIG_REG_OFFSET(address)  (((address)-EVERGREEN_CONFIG_REG_OFFSET) >> 2)
 #define TERAKAN_CONTEXT_REG_OFFSET(address) (((address)-EVERGREEN_CONTEXT_REG_OFFSET) >> 2)
 #define TERAKAN_CTL_CONST_OFFSET(address)   (((address)-EVERGREEN_CTL_CONST_OFFSET) >> 2)
+#define TERAKAN_LOOP_CONST_OFFSET(address)  (((address)-EVERGREEN_LOOP_CONST_OFFSET) >> 2)
+
+/* PKT3 shader_type bit (bit 1 of the header). On Evergreen the CP routes register/resource
+ * writes to either the graphics or compute context shadow based on this bit. Compute-pipeline
+ * state writes and DISPATCH_DIRECT must set it so they share the same context on the HW side.
+ * Mirrors `PKT3C(...)` in `evergreen_compute.c`. */
+#define TERAKAN_PKT3_SHADER_TYPE_CS 0x00000002u
 
 /* Given that Terakan exposes more sampled image bindings than the Gallium R600 driver due to
  * separate images and samplers, the number of bindings may be much bigger, and thus, also taking
@@ -132,6 +139,26 @@ struct terakan_push_buffer {
    struct list_head link;
 };
 
+/* Debug probe attached to an IB when TERAKAN_DEBUG_DUMP_SCRATCH is set.
+ * Captures a CPU mapping / size of a scratch BO whose GPU-written contents
+ * we want to inspect mid-submission. `bo` is referenced only as an opaque
+ * handle (used by the winsys to wait on the BO fence); `mapping` and
+ * `size_bytes` are read directly from the CPU after the wait.
+ */
+struct terakan_debug_scratch_probe {
+   char label[48];
+   struct terakan_bo const * bo;
+   void const * mapping;
+   uint32_t size_bytes;
+};
+
+/* Upper bound on probes attached to a single dispatch / IB. Two slots are consumed
+ * by the compute-multiview-indirect emit path (primary scratch on CB_COLOR#1 and
+ * a CB_COLOR#0 wrong-RAT probe); the rest are headroom. Overflow is silently
+ * dropped with a stderr warning — see terakan_debug_attach_scratch_probe().
+ */
+#define TERAKAN_DEBUG_SCRATCH_PROBE_MAX 4u
+
 struct terakan_command_buffer_indirect_buffer {
    /* If owned, within terakan_command_buffer::indirect_buffers.
     * If free, within terakan_command_pool::indirect_buffers_free.
@@ -149,6 +176,19 @@ struct terakan_command_buffer_indirect_buffer {
     * the pointer to the array of relocations is NULL.
     */
    void * relocations;
+
+   /* TERAKAN_DEBUG_DUMP_SCRATCH probes. Each slot occupied in `post_submit_scratch_probes`
+    * requests a BO-idle wait followed by a hex dump after this IB is submitted; each slot
+    * in `pre_submit_scratch_probes` requests a dump (no wait — the prior IB already waited)
+    * just before this IB is submitted. Pre/post arrays are populated in lockstep by
+    * `terakan_debug_attach_scratch_probe` so the dump files can be diffed as a CPU-side
+    * mutation cross-check. Multiple probes allow one dispatch to observe several BOs
+    * simultaneously (e.g. primary scratch + secondary wrong-RAT probe).
+    */
+   uint8_t pre_submit_scratch_probe_count;
+   uint8_t post_submit_scratch_probe_count;
+   struct terakan_debug_scratch_probe pre_submit_scratch_probes[TERAKAN_DEBUG_SCRATCH_PROBE_MAX];
+   struct terakan_debug_scratch_probe post_submit_scratch_probes[TERAKAN_DEBUG_SCRATCH_PROBE_MAX];
 };
 
 struct terakan_gfx_command_writer;
@@ -236,8 +276,10 @@ struct terakan_gfx_command_writer {
     * entrypoints through `_split_for_draw_compute_switch`. Evergreen's graphics and compute state
     * cannot be safely switched mid-IB — on mode flip the current IB must be closed with a cache
     * flush so the kernel-submitted next IB re-establishes the destination mode's register state.
-    * Dormant today: `vkCreateComputePipelines` returns `VK_ERROR_FEATURE_NOT_PRESENT`
-    * (`terakan_pipeline.c:122-138`), so no dispatch ever runs and `is_compute_active` never flips.
+    * `vkCreateComputePipelines` still returns `VK_ERROR_FEATURE_NOT_PRESENT`
+    * (`terakan_pipeline.c:122-138`), but the multiview-indirect patcher
+    * (`terakan_meta_compute_multiview_indirect.c`) emits an internal `PKT3_DISPATCH_DIRECT` and
+    * flips the flag — so the split/clear paths must be correct today.
     * active-vulkan-1.0.md task #10 sub-step (a.1).
     */
    bool is_compute_active;
@@ -263,6 +305,16 @@ struct terakan_gfx_command_writer {
 
    /* Modifies hw_state_draw and push_constants_state. */
    struct terakan_state_draw state_draw;
+
+   /* Queued pre-submit scratch probes. Populated by `terakan_debug_attach_scratch_probe` and
+    * consumed by the next `terakan_gfx_command_writer_new_indirect_buffer` call, which copies
+    * them into the newly opened IB's `pre_submit_scratch_probes` array. Allows the
+    * compute-side dispatch to also request dumps of the same memory from the next (graphics)
+    * IB's pre-submit site, mirroring the post-submit array.
+    */
+   uint8_t pending_pre_submit_scratch_probe_count;
+   struct terakan_debug_scratch_probe
+      pending_pre_submit_scratch_probes[TERAKAN_DEBUG_SCRATCH_PROBE_MAX];
 };
 
 TERAKAN_DEVICE_DEFINE_OBJECT_SHORTCUTS(gfx_command_writer,
@@ -363,9 +415,9 @@ void terakan_gfx_command_writer_emit_event_write_eop_discarding_data(
 /* Splits the current hardware indirect buffer at a graphics↔compute bind-point transition.
  * Evergreen's graphics and compute state cannot be safely switched mid-IB, so when
  * `is_compute_active` disagrees with `entering_compute` and the IB has content, this flushes the
- * old mode's writes, closes the IB, and lets the next IB's preamble re-establish the destination
- * context. Dormant today — `is_compute_active` never flips because `vkCreateComputePipelines`
- * returns `VK_ERROR_FEATURE_NOT_PRESENT`. active-vulkan-1.0.md task #10 sub-step (a.2).
+ * old mode's writes, closes the IB, assigns `is_compute_active = entering_compute`, and lets the
+ * next IB's preamble re-establish the destination context.
+ * active-vulkan-1.0.md task #10 sub-step (a.2).
  */
 void terakan_gfx_command_writer_split_for_draw_compute_switch(
    struct terakan_gfx_command_writer * command_writer, bool entering_compute);
@@ -378,6 +430,31 @@ void terakan_gfx_command_writer_split_for_draw_compute_switch(
  */
 void terakan_gfx_command_writer_before_app_dispatch(
    struct terakan_gfx_command_writer * command_writer);
+
+/* Returns the TERAKAN_DEBUG_DUMP_SCRATCH output path, or NULL when the probe is disabled.
+ * Cached — safe to call per-dispatch. Callers should early-out on NULL to avoid the probe
+ * overhead (BO wait + file write) in non-debug builds / runs.
+ */
+char const * terakan_debug_scratch_probe_env_path(void);
+
+/* Attaches a scratch-dump probe to the current graphics IB (the one that will contain the
+ * caller's DISPATCH_DIRECT) as "post-submit, wait + dump", and queues the same probe to be
+ * attached to the next IB as "pre-submit, dump only". The two dumps bracket the IB boundary
+ * on the CPU side — identical bytes confirm no CPU-side mutation, differing bytes are a
+ * smoking gun for driver-internal corruption. No-op when TERAKAN_DEBUG_DUMP_SCRATCH is unset.
+ * `label` is copied; must fit `terakan_debug_scratch_probe::label` (truncated otherwise).
+ */
+void terakan_debug_attach_scratch_probe(struct terakan_gfx_command_writer * command_writer,
+                                        char const * label, struct terakan_bo const * bo,
+                                        void const * mapping, uint32_t size_bytes);
+
+/* Dumps a scratch probe's current CPU-mapped bytes to the TERAKAN_DEBUG_DUMP_SCRATCH file.
+ * No-op when the env var is unset. `phase` tags the dump record (e.g. "post-compute-ib",
+ * "pre-draw-ib"). Thread-safe via file-append + fsync; serializes with other dumps via a
+ * monotonic sequence number.
+ */
+void terakan_debug_dump_scratch_probe(struct terakan_debug_scratch_probe const * probe,
+                                      char const * phase);
 
 struct terakan_command_pool {
    struct vk_command_pool vk;

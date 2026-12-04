@@ -281,6 +281,19 @@ terakan_queue_submit(struct vk_queue * const queue_base, struct vk_queue_submit 
                            link) {
          /* The winsys may not support empty indirect buffers. */
          assert(command_buffer_indirect_buffer->indirect_buffer_size_dwords != 0);
+
+         /* TERAKAN_DEBUG_DUMP_SCRATCH pre-submit probe: dump the scratch BO just before the
+          * graphics IB submits. Memory is already in a defined state because the prior
+          * compute IB's post-submit probe waited on its BO fence.
+          */
+         for (uint8_t probe_i = 0;
+              probe_i < command_buffer_indirect_buffer->pre_submit_scratch_probe_count;
+              ++probe_i) {
+            terakan_debug_dump_scratch_probe(
+               &command_buffer_indirect_buffer->pre_submit_scratch_probes[probe_i],
+               "pre-draw-ib");
+         }
+
          VkResult const command_buffer_submit_result = device->winsys_fn->queue->submit(
             queue->submission_context, command_buffer_indirect_buffer->bo_reference_count,
             command_buffer_indirect_buffer->bo_references,
@@ -299,6 +312,23 @@ terakan_queue_submit(struct vk_queue * const queue_base, struct vk_queue_submit 
             mtx_unlock(&device->completion_mutex);
             cnd_broadcast(&device->completion_condition);
             return VK_ERROR_DEVICE_LOST;
+         }
+
+         /* TERAKAN_DEBUG_DUMP_SCRATCH post-submit probe: wait for the compute IB's scratch BO
+          * to finish on GPU, then dump its CPU-visible contents. If the winsys does not
+          * implement `debug_wait_bo_idle`, the dump proceeds without a wait — useful as a
+          * no-op on WDDM but meaningless as a race diagnostic there.
+          */
+         for (uint8_t probe_i = 0;
+              probe_i < command_buffer_indirect_buffer->post_submit_scratch_probe_count;
+              ++probe_i) {
+            struct terakan_debug_scratch_probe const * const probe =
+               &command_buffer_indirect_buffer->post_submit_scratch_probes[probe_i];
+            if (device->winsys_fn->queue->debug_wait_bo_idle != NULL && probe->bo != NULL) {
+               (void)device->winsys_fn->queue->debug_wait_bo_idle(queue->submission_context,
+                                                                  probe->bo);
+            }
+            terakan_debug_dump_scratch_probe(probe, "post-compute-ib");
          }
       }
    }

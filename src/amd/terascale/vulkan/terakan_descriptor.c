@@ -55,11 +55,45 @@ terakan_color_descriptor_calculate_buffer_base_pitch_dim_offset(
                                  8 -
                               1);
 
+   /* DRM Radeon 2.50.0 computes surface size as (pitch * slice) in the CB validator and compares it
+    * against bo_size. Providing the smallest pitch above only works if slice is zero; otherwise
+    * stack garbage here yields enormous layer sizes and the kernel rejects the submission. The HW
+    * ignores SLICE_TILE_MAX in buffer/RAT mode, so zero is safe.
+    */
+   descriptor->slice = 0;
+
    uint32_t const alignment_elements = (va - va_aligned) / bytes_per_element;
    *alignment_offset_elements_out = alignment_elements;
 
    assert(elements != 0);
-   descriptor->dim = (uint32_t)(alignment_elements + elements - 1);
+   /* The Evergreen CB stalls the ring when a RAT UAV is bound with WIDTH_MAX < PITCH_TILE_MAX
+    * (raw register values) and MEM_RAT writes are issued against it. Observed on a Sumo APU with a
+    * 16-byte COLOR_32 buffer (WIDTH_MAX=3) and the minimum legal buffer pitch (PITCH_TILE_MAX=7):
+    * the compute dispatch never retired and the kernel reported a ring 0 stall. Clamp WIDTH_MAX up
+    * to PITCH_TILE_MAX to satisfy the constraint; the HW only writes within the shader's actual
+    * write span, and DRM Radeon's CB validator computes surface size as (pitch * slice) with
+    * slice=0, so widening DIM does not affect the bo_size check.
+    */
+   uint32_t const width_max = (uint32_t)(alignment_elements + elements - 1);
+   uint32_t const pitch_tile_max = G_028C64_PITCH_TILE_MAX(descriptor->pitch);
+   /* TERAKAN_DEBUG_UNCLAMP_CB_COLOR_DIM: diagnostic probe. The MAX2 clamp was added to
+    * avoid a Sumo ring stall when WIDTH_MAX < PITCH_TILE_MAX, but r600's reference
+    * (evergreen_state.c:evergreen_set_color_surface_buffer line 1150) sets
+    * color->dim = width_elements - 1 unclamped and does not ring-stall. The 5a scratch
+    * writes drop silently (CP sentinel lands, MEM_RAT writes don't) on draws=1 where
+    * natural DIM=3 < PITCH_TILE_MAX=7, forcing DIM=7 via this clamp. Hypothesis: the
+    * clamp converts a ring stall into a silent write drop; the "real" gate is that
+    * DIM must equal width_elements - 1 (not padded) for Sumo MEM_RAT to retire. If
+    * this probe lets 5a writes land, remove the clamp (and investigate the original
+    * ring-stall cause — likely addressed now by FULL_INVALIDATE_BEFORE_DISPATCH). If
+    * the dispatch ring-stalls instead, the clamp is still load-bearing and the write-
+    * drop has a different root cause.
+    */
+   if (unlikely(getenv("TERAKAN_DEBUG_UNCLAMP_CB_COLOR_DIM") != NULL)) {
+      descriptor->dim = width_max;
+   } else {
+      descriptor->dim = MAX2(width_max, pitch_tile_max);
+   }
 }
 
 bool

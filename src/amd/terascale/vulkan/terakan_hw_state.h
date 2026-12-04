@@ -583,6 +583,16 @@ void terakan_hw_state_draw_set_cb_color(struct terakan_hw_state_draw * state, ui
 void terakan_hw_state_draw_set_cb_color1_dual_source(struct terakan_hw_state_draw * state,
                                                      uint32_t source_format);
 
+/* Marks a CB slot as inactive by queuing CB_COLOR#N_INFO = 0 (FORMAT = INVALID) for the next
+ * state emit, without touching BASE / PITCH / SIZE / SLICE. Used to hide RTV slots from the CB
+ * block during a compute dispatch inside a render pass — SURFACE_SYNC with CB_ACTION_ENA would
+ * otherwise wait for every live CB slot to reach a drainable state, and slots bound to the live
+ * render target cannot drain between draws. The slot remains in `ever_written`, so a subsequent
+ * `set_cb_color` (or the meta restore path) re-binds it on the next draw.
+ */
+void terakan_hw_state_draw_set_cb_color_disabled(struct terakan_hw_state_draw * state,
+                                                 uint32_t color_index);
+
 /* Section 14.2.3. "Allocation of Descriptor Sets" of the Vulkan 1.3.275 specification says:
  *
  *     "For descriptor set bindings created without the VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT
@@ -739,8 +749,9 @@ void terakan_hw_state_draw_emit_all(struct terakan_gfx_command_writer * command_
  * perturb shared CB/RAT state on Evergreen even when the Vulkan graphics pipeline is unchanged
  * across the dispatch. Covers CB_TARGET_MASK, CB_COLOR_CONTROL, and the CB_COLOR per-slot
  * descriptors (widens `cb_color.modified` to `ever_written` first, matching `emit_all`'s shape).
- * Dormant today — unused until `vkCmdDispatch*` is wired. active-vulkan-1.0.md task #10 sub-step
- * (a.5).
+ * Also clears SQ_PGM_CS's ever_written bit so the compute preamble doesn't leak into the next
+ * graphics IB via emit_all (see implementation comment for why). Dormant today — unused until
+ * `vkCmdDispatch*` is wired. active-vulkan-1.0.md task #10 sub-step (a.5).
  */
 void terakan_hw_state_draw_restore_cb_state_after_compute(struct terakan_hw_state_draw * state);
 

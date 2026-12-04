@@ -244,6 +244,15 @@ struct terakan_queue_winsys_fn {
    /* On failure, returns VK_ERROR_OUT_OF_HOST_MEMORY or VK_ERROR_OUT_OF_DEVICE_MEMORY. */
    VkResult (*completion_submission_alloc_and_init_winsys)(
       struct terakan_queue * queue, struct terakan_queue_completion_submission ** submission_out);
+
+   /* TERAKAN_DEBUG_DUMP_SCRATCH only — wait for `bo` to become idle on the GPU. Must return in
+    * finite time on a hang. Called by the queue submit loop between IBs to flush compute-side
+    * writes before a CPU-side dump; perturbs timing, so gated on an env var. May be NULL on
+    * winsys implementations where the probe is not wired (e.g. WDDM) — the queue falls back to
+    * emitting the dump without a wait, which on those winsys will return pre-dispatch state.
+    */
+   bool (*debug_wait_bo_idle)(struct terakan_queue_submission_context * submission_context,
+                              struct terakan_bo const * bo);
 };
 
 #ifdef __cplusplus

@@ -68,6 +68,16 @@ bool terakan_nir_compact_fragment_data_locations(nir_shader * shader,
 bool terakan_nir_lower_bindings(nir_shader * shader, struct terakan_pipeline_layout const * layout,
                                 BITSET_WORD * resources_needed, uint32_t * samplers_needed);
 
+/* Lower VK_KHR_multiview: for view_mask != 0 in a VS, rewrite load_instance_id to the
+ * Vulkan-visible instance ID, replace load_view_index with the decoded view, and emit
+ * stores to VARYING_SLOT_LAYER (so layered rendering targets the right framebuffer layer)
+ * and VARYING_SLOT_VIEW_INDEX (so fragment stage can read gl_ViewIndex). FS lowers
+ * load_view_index to load_layer_id. Compute is a no-op. For view_mask == 0, all stages
+ * just scrub any stray load_view_index to zero so SFN never sees the intrinsic.
+ * Modelled on anv_nir_lower_multiview.c.
+ */
+bool terakan_nir_lower_multiview(nir_shader * shader, uint32_t view_mask);
+
 /* Divide the sample coordinates by `textureSize(tex, 0)` for `txl` / `txd` operations that may
  * observe a sampler created with `unnormalizedCoordinates`, predicated on the per-stage mask in
  * `terakan_push_constants_driver::sampler_unnormalized`. R8xx has no `FORCE_UNNORMALIZED` in the

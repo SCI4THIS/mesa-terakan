@@ -48,7 +48,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 bool
 terakan_vertex_input_attribute_translate(uint32_t const location, uint32_t const binding,
@@ -1212,6 +1214,49 @@ terakan_vertex_input_create_fs_program(bool const is_r9xx, uint32_t const alu_qw
       *(next_dword++) = 0;
    }
    util_memcpy_cpu_to_le32(next_dword, fetch, sizeof(uint32_t) * 4 * fetch_count);
+
+   {
+      char const * const dump_env = getenv("TERAKAN_DEBUG_DUMP_FETCH_SHADER");
+      if (dump_env != NULL && dump_env[0] != '\0' && strcmp(dump_env, "0") != 0) {
+         uint32_t const * const base = (uint32_t const *)program_out;
+         uint32_t const total_dwords =
+            terakan_vertex_input_fs_byte_count(alu_qword_count, alu_clause_count, fetch_count) /
+            sizeof(uint32_t);
+         uint32_t const fetch_cf_count = DIV_ROUND_UP(fetch_count, 0x40);
+         uint32_t const cf_dwords = 2 * (alu_clause_count + fetch_cf_count + 1);
+         uint32_t const alu_body_dwords = 2 * alu_qword_count;
+         uint32_t const aligned_alu_end_dwords =
+            2 * ALIGN_POT(alu_clause_count + fetch_cf_count + 1 + alu_qword_count, 2);
+
+         fprintf(stderr, "=== TERAKAN FETCH SHADER DUMP ===\n");
+         fprintf(stderr, "is_r9xx=%d alu_qwords=%u alu_clauses=%u fetch_count=%u total_dwords=%u\n",
+                 (int)is_r9xx, alu_qword_count, alu_clause_count, fetch_count, total_dwords);
+         uint32_t idx = 0;
+         for (uint32_t i = 0; i < alu_clause_count; ++i, idx += 2) {
+            fprintf(stderr, "  ALU_CF[%u] @dw%u: %08x %08x\n", i, idx, base[idx], base[idx + 1]);
+         }
+         for (uint32_t i = 0; i < fetch_cf_count; ++i, idx += 2) {
+            fprintf(stderr, "  FETCH_CF[%u] @dw%u: %08x %08x\n", i, idx, base[idx], base[idx + 1]);
+         }
+         fprintf(stderr, "  RETURN_CF @dw%u: %08x %08x\n", idx, base[idx], base[idx + 1]);
+         idx += 2;
+         assert(idx == cf_dwords);
+         for (uint32_t i = 0; i < alu_qword_count; ++i, idx += 2) {
+            fprintf(stderr, "  ALU_QW[%u] @dw%u: %08x %08x\n", i, idx, base[idx], base[idx + 1]);
+         }
+         assert(idx == cf_dwords + alu_body_dwords);
+         if (idx < aligned_alu_end_dwords) {
+            fprintf(stderr, "  PAD @dw%u: %08x\n", idx, base[idx]);
+            idx += 1;
+         }
+         assert(idx == aligned_alu_end_dwords);
+         for (uint32_t i = 0; i < fetch_count; ++i, idx += 4) {
+            fprintf(stderr, "  FETCH[%u] @dw%u: %08x %08x %08x %08x\n", i, idx, base[idx],
+                    base[idx + 1], base[idx + 2], base[idx + 3]);
+         }
+         fprintf(stderr, "=== END TERAKAN FETCH SHADER DUMP ===\n");
+      }
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL

@@ -57,7 +57,21 @@ static struct debug_control const terakan_debug_options[] = {{"startup", TERAKAN
 static struct vk_instance_extension_table const terakan_instance_extensions_supported = {
    .EXT_debug_report = true,
    .EXT_debug_utils = true,
+   /* VK_KHR_device_group_creation (#71, Vulkan 1.1, instance). Reports a trivial single-device
+    * group via `terakan_EnumeratePhysicalDeviceGroups` vk_runtime implementation.
+    */
+   .KHR_device_group_creation = true,
    .KHR_external_memory_capabilities = true,
+   /* VK_KHR_external_semaphore_capabilities (#77, Vulkan 1.1, instance) and
+    * VK_KHR_external_fence_capabilities (#113, Vulkan 1.1, instance). Required for 1.1 core
+    * promotion. vk_runtime's vk_common_GetPhysicalDeviceExternalSemaphoreProperties /
+    * vk_common_GetPhysicalDeviceExternalFenceProperties return empty handle-type flags when the
+    * driver doesn't support any exportable types — spec-compliant since Terakan does not
+    * implement sync-file import/export on legacy radeon (see the clear-sync-file-ops comment at
+    * `winsys/drm_radeon/terakan_physical_device_drm_radeon.c:320-328`).
+    */
+   .KHR_external_semaphore_capabilities = true,
+   .KHR_external_fence_capabilities = true,
    .KHR_get_physical_device_properties2 = true,
 
 #if defined(TERAKAN_USE_WSI_PLATFORM)

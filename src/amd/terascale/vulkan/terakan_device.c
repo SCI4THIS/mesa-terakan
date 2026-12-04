@@ -23,6 +23,7 @@
 
 #include "terakan_device.h"
 
+#include "meta/terakan_meta_compute_multiview_indirect.h"
 #include "meta/terakan_meta_compute_query_copy.h"
 #include "terakan_command_buffer.h"
 #include "terakan_cp_dma.h"
@@ -58,6 +59,8 @@ terakan_device_finish(struct terakan_device * const device)
 
    cnd_destroy(&device->completion_condition);
    mtx_destroy(&device->completion_mutex);
+
+   terakan_device_multiview_indirect_shader_finish(device);
 
    terakan_device_query_copy_shader_finish(device);
 
@@ -189,6 +192,7 @@ terakan_device_init(struct terakan_device * const device,
             util_cpu_to_le32(S_SQ_CF_WORD1_BARRIER(1) | EG_V_SQ_CF_WORD1_SQ_CF_INST_RETURN);
          memset(&device->empty_vertex_input, 0, sizeof(device->empty_vertex_input));
          device->empty_vertex_input.program_bo = device->meta_shaders_bo;
+         device->empty_vertex_input.program_va_shr8 = meta_shaders_va_shr8;
       }
       /* Meta shaders. */
       for (size_t meta_shader_index = 0; meta_shader_index < TERAKAN_META_SHADER_COUNT;
@@ -221,10 +225,18 @@ terakan_device_init(struct terakan_device * const device,
       goto fail_meta_shaders_bo;
    }
 
+   memset(&device->multiview_indirect_shader, 0, sizeof(device->multiview_indirect_shader));
+   result = terakan_device_multiview_indirect_shader_init(device);
+   if (result != VK_SUCCESS) {
+      result = vk_errorf(physical_device->vk.instance, result,
+                         "Failed to compile the multiview indirect patcher shader");
+      goto fail_query_copy_shader;
+   }
+
    if (mtx_init(&device->completion_mutex, mtx_plain) != thrd_success) {
       result = vk_errorf(physical_device->vk.instance, VK_ERROR_OUT_OF_HOST_MEMORY,
                          "Failed to initialize the submission mutex");
-      goto fail_query_copy_shader;
+      goto fail_multiview_indirect_shader;
    }
    if (cnd_init(&device->completion_condition) != thrd_success) {
       result = vk_errorf(physical_device->vk.instance, VK_ERROR_OUT_OF_HOST_MEMORY,
@@ -279,6 +291,8 @@ fail_queues:
    cnd_destroy(&device->completion_condition);
 fail_completion_mutex:
    mtx_destroy(&device->completion_mutex);
+fail_multiview_indirect_shader:
+   terakan_device_multiview_indirect_shader_finish(device);
 fail_query_copy_shader:
    terakan_device_query_copy_shader_finish(device);
 fail_meta_shaders_bo:

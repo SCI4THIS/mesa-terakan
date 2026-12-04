@@ -67,9 +67,13 @@ terakan_pipeline_compute_create(struct terakan_device * const device,
    uint32_t const * const spirv = terakan_pipeline_stage_spirv(stage_info, &spirv_size_bytes);
    assert(spirv != NULL);
 
+   /* Compute never has multiview — view_mask stays 0. The lowering pass in `spirv_to_nir`
+    * still runs so a stray `load_view_index` (legal in SPIR-V with SPV_KHR_multiview) is
+    * scrubbed before reaching SFN.
+    */
    nir_shader * nir =
       terakan_shader_spirv_to_nir(device, spirv_size_bytes, spirv, MESA_SHADER_COMPUTE,
-                                  stage_info->pName, stage_info->pSpecializationInfo);
+                                  stage_info->pName, stage_info->pSpecializationInfo, 0);
    if (nir == NULL) {
       result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
       goto fail_pipeline;

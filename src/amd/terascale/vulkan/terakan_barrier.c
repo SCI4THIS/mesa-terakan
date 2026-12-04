@@ -36,6 +36,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 /* Apply aliases and filter out access not performed by the involved stages. */
 static void
@@ -308,66 +309,75 @@ terakan_barrier_emit_pending_actions(struct terakan_gfx_command_writer * const c
    uint32_t cp_coher_cntl_cb_db_dest_base_ena = 0;
    uint32_t cp_coher_cntl = 0;
 
-   /* Flushes are performed in bottom-to-top-of-pipe order, so preceding flushes are likely to be
-    * able to make subsequent ones not have to wait.
+   /* Precompute which CB/DB base-ena mask the closing SURFACE_SYNC will carry — this decides
+    * whether PS_PARTIAL_FLUSH has to be emitted as its own packet (SURFACE_SYNC with any
+    * CB/DB_DEST_BASE_ENA implies PS_PARTIAL_FLUSH, so we skip the standalone event in that case).
+    * The actual CB/DB TS events are emitted below, AFTER the partial-flush wait packets.
     */
+   bool const flush_cb_uav = (actions & TERAKAN_BARRIER_ACTION_FLUSH_INV_CB_UAV) != 0;
+   bool const flush_cb_rtv_data = (actions & TERAKAN_BARRIER_ACTION_FLUSH_INV_CB_RTV_DATA) != 0;
+   bool const flush_cb_rtv_meta = (actions & TERAKAN_BARRIER_ACTION_FLUSH_INV_CB_RTV_META) != 0;
+   bool const flush_db_data = (actions & TERAKAN_BARRIER_ACTION_FLUSH_INV_DB_DATA) != 0;
+   bool const flush_db_meta = (actions & TERAKAN_BARRIER_ACTION_FLUSH_INV_DB_META) != 0;
 
-   /* Wait for graphics writes to be flushed to prevent read/write-after-write hazards. */
-
-   if (actions &
-       (TERAKAN_BARRIER_ACTION_FLUSH_INV_CB_UAV | TERAKAN_BARRIER_ACTION_FLUSH_INV_CB_RTV_DATA |
-        TERAKAN_BARRIER_ACTION_FLUSH_INV_CB_RTV_META)) {
-      cp_coher_cntl_cb_db_dest_base_ena |=
-         S_0085F0_CB0_DEST_BASE_ENA(1) | S_0085F0_CB1_DEST_BASE_ENA(1) |
-         S_0085F0_CB2_DEST_BASE_ENA(1) | S_0085F0_CB3_DEST_BASE_ENA(1) |
-         S_0085F0_CB4_DEST_BASE_ENA(1) | S_0085F0_CB5_DEST_BASE_ENA(1) |
-         S_0085F0_CB6_DEST_BASE_ENA(1) | S_0085F0_CB7_DEST_BASE_ENA(1);
-      cp_coher_cntl |= S_0085F0_CB_ACTION_ENA(1);
-      if (actions & TERAKAN_BARRIER_ACTION_FLUSH_INV_CB_UAV) {
+   if (flush_cb_uav || flush_cb_rtv_data || flush_cb_rtv_meta) {
+      /* TERAKAN_DEBUG_CB_UAV_FLUSH_NARROW: diagnostic probe for a ring-0 stall in the
+       * multiview-indirect compute→graphics barrier. The default mask drains ALL CB slots
+       * (CB0-CB11_DEST_BASE_ENA). CB0 inside a live render pass is bound to the real color
+       * target and has pending writes that MC cannot drain in isolation — the CB state
+       * machine deadlocks waiting for the next pixel export that is never coming because
+       * we are in a compute→graphics transition. When the env var is set AND the only CB
+       * flush requested is CB UAV (no RTV flush, which would legitimately need CB0), skip
+       * CB0 from the DEST_BASE_ENA mask. The multiview-indirect patcher writes through
+       * CB1 (RAT1) only, so draining CB1 alone should make RAT writes visible to MC.
+       * This is a probe. If it works, it localises the problem to CB0's drain within an
+       * open render pass; if it still hangs, the CB state machine refuses any drain while
+       * CB0 is attached — and we'll need to suspend/resume the render pass around the
+       * dispatch instead.
+       */
+      bool const narrow_cb_uav_only =
+         flush_cb_uav && !flush_cb_rtv_data && !flush_cb_rtv_meta &&
+         unlikely(getenv("TERAKAN_DEBUG_CB_UAV_FLUSH_NARROW") != NULL);
+      if (narrow_cb_uav_only) {
+         cp_coher_cntl_cb_db_dest_base_ena |= S_0085F0_CB1_DEST_BASE_ENA(1);
+      } else {
          cp_coher_cntl_cb_db_dest_base_ena |=
-            S_0085F0_CB8_DEST_BASE_ENA(1) | S_0085F0_CB9_DEST_BASE_ENA(1) |
-            S_0085F0_CB10_DEST_BASE_ENA(1) | S_0085F0_CB11_DEST_BASE_ENA(1);
-         cp_coher_cntl |= S_0085F0_SMX_ACTION_ENA(1);
-         /* Flushes and invalidates RTV and UAV data, but not meta. */
-         terakan_gfx_command_writer_emit_event_write_eop_discarding_data(
-            command_writer, EVENT_TYPE(EVENT_TYPE_FLUSH_AND_INV_CB_DATA_TS) | EVENT_INDEX(5));
-      } else if (actions & TERAKAN_BARRIER_ACTION_FLUSH_INV_CB_RTV_DATA) {
-         /* Flushes and invalidates RTV data, but not meta or UAV data. */
-         terakan_barrier_emit_event_write(
-            command_writer, EVENT_TYPE(EVENT_TYPE_FLUSH_AND_INV_CB_PIXEL_DATA) | EVENT_INDEX(0));
+            S_0085F0_CB0_DEST_BASE_ENA(1) | S_0085F0_CB1_DEST_BASE_ENA(1) |
+            S_0085F0_CB2_DEST_BASE_ENA(1) | S_0085F0_CB3_DEST_BASE_ENA(1) |
+            S_0085F0_CB4_DEST_BASE_ENA(1) | S_0085F0_CB5_DEST_BASE_ENA(1) |
+            S_0085F0_CB6_DEST_BASE_ENA(1) | S_0085F0_CB7_DEST_BASE_ENA(1);
       }
-      if (actions & TERAKAN_BARRIER_ACTION_FLUSH_INV_CB_RTV_META) {
-         terakan_barrier_emit_event_write(
-            command_writer, EVENT_TYPE(EVENT_TYPE_FLUSH_AND_INV_CB_META) | EVENT_INDEX(0));
+      cp_coher_cntl |= S_0085F0_CB_ACTION_ENA(1);
+      if (flush_cb_uav) {
+         if (!narrow_cb_uav_only) {
+            cp_coher_cntl_cb_db_dest_base_ena |=
+               S_0085F0_CB8_DEST_BASE_ENA(1) | S_0085F0_CB9_DEST_BASE_ENA(1) |
+               S_0085F0_CB10_DEST_BASE_ENA(1) | S_0085F0_CB11_DEST_BASE_ENA(1);
+         }
+         cp_coher_cntl |= S_0085F0_SMX_ACTION_ENA(1);
       }
    }
-
-   if (actions &
-       (TERAKAN_BARRIER_ACTION_FLUSH_INV_DB_DATA | TERAKAN_BARRIER_ACTION_FLUSH_INV_DB_META)) {
+   if (flush_db_data || flush_db_meta) {
       cp_coher_cntl_cb_db_dest_base_ena |= S_0085F0_DB_DEST_BASE_ENA(1);
       cp_coher_cntl |= S_0085F0_DB_ACTION_ENA(1);
-      if (!(~actions & (TERAKAN_BARRIER_ACTION_FLUSH_INV_DB_DATA |
-                        TERAKAN_BARRIER_ACTION_FLUSH_INV_DB_META))) {
-         terakan_barrier_emit_event_write(
-            command_writer, EVENT_TYPE(EVENT_TYPE_DB_CACHE_FLUSH_AND_INV) | EVENT_INDEX(0));
-      } else {
-         if (actions & TERAKAN_BARRIER_ACTION_FLUSH_INV_DB_DATA) {
-            terakan_gfx_command_writer_emit_event_write_eop_discarding_data(
-               command_writer, EVENT_TYPE(EVENT_TYPE_FLUSH_AND_INV_DB_DATA_TS) | EVENT_INDEX(5));
-         }
-         if (actions & TERAKAN_BARRIER_ACTION_FLUSH_INV_DB_META) {
-            terakan_barrier_emit_event_write(
-               command_writer, EVENT_TYPE(EVENT_TYPE_FLUSH_AND_INV_DB_META) | EVENT_INDEX(0));
-         }
-      }
    }
 
-   /* Wait for graphics stages that perform reads to become idle before invalidating their read
-    * caches via SURFACE_SYNC and launching new work to prevent write-after-read hazards.
-    *
-    * SURFACE_SYNC with any CB/DB_DEST_BASE_ENA implies PS_PARTIAL_FLUSH.
+   /* Emit partial-flush wait packets FIRST, before any CB/DB TS events. Rationale: r600's
+    * r600_flush_emit (gallium/drivers/r600/r600_hw_context.c:103-114) emits PS_PARTIAL_FLUSH
+    * and CS_PARTIAL_FLUSH before CB_META / DB_META / CACHE_FLUSH_AND_INV, with the comment:
+    * "Wait packets must be executed first, because SURFACE_SYNC doesn't wait for shaders if
+    * it's not flushing CB or DB." For compute → graphics transitions (multiview-indirect
+    * patcher writes scratch via CB RAT, then the next graphics IB's DRAW_INDIRECT PFP reads
+    * it), CB_TS fires at bottom-of-pipe once CB drains — and if any CS waves still have SX
+    * exports in flight to CB, we want them submitted (via CS_PARTIAL_FLUSH) before the TS
+    * is latched. The previous bottom-to-top order would often happen to work because the
+    * subsequent SURFACE_SYNC(CB_ACTION_ENA) re-waits on CB idle, but it left a timing window
+    * on Sumo where dEQP-VK.multiview.draw_indirect.no_queries.8 would stall ring 0 with VGT
+    * busy on garbage indirect args.
     */
-
+   /* SURFACE_SYNC with any CB/DB_DEST_BASE_ENA implies PS_PARTIAL_FLUSH, so skip the standalone
+    * event when the closing SURFACE_SYNC already covers it.
+    */
    if (!cp_coher_cntl_cb_db_dest_base_ena) {
       if (actions & TERAKAN_BARRIER_ACTION_PARTIAL_FLUSH_CP_THROUGH_PS) {
          terakan_barrier_emit_event_write(command_writer,
@@ -381,6 +391,50 @@ terakan_barrier_emit_pending_actions(struct terakan_gfx_command_writer * const c
    if (actions & TERAKAN_BARRIER_ACTION_PARTIAL_FLUSH_CS) {
       terakan_barrier_emit_event_write(command_writer,
                                        EVENT_TYPE(EVENT_TYPE_CS_PARTIAL_FLUSH) | EVENT_INDEX(4));
+   }
+
+   /* CB TS events: now that the preceding partial flushes have drained SX/compute, these fire
+    * at bottom-of-pipe once CB finishes accepting all pending writes.
+    */
+   if (flush_cb_uav) {
+      /* Flushes and invalidates RTV and UAV data, but not meta. */
+      terakan_gfx_command_writer_emit_event_write_eop_discarding_data(
+         command_writer, EVENT_TYPE(EVENT_TYPE_FLUSH_AND_INV_CB_DATA_TS) | EVENT_INDEX(5));
+   } else if (flush_cb_rtv_data) {
+      /* Flushes and invalidates RTV data, but not meta or UAV data. */
+      terakan_barrier_emit_event_write(
+         command_writer, EVENT_TYPE(EVENT_TYPE_FLUSH_AND_INV_CB_PIXEL_DATA) | EVENT_INDEX(0));
+   }
+   if (flush_cb_rtv_meta) {
+      terakan_barrier_emit_event_write(
+         command_writer, EVENT_TYPE(EVENT_TYPE_FLUSH_AND_INV_CB_META) | EVENT_INDEX(0));
+   }
+
+   if (flush_db_data || flush_db_meta) {
+      if (flush_db_data && flush_db_meta) {
+         terakan_barrier_emit_event_write(
+            command_writer, EVENT_TYPE(EVENT_TYPE_DB_CACHE_FLUSH_AND_INV) | EVENT_INDEX(0));
+      } else {
+         if (flush_db_data) {
+            terakan_gfx_command_writer_emit_event_write_eop_discarding_data(
+               command_writer, EVENT_TYPE(EVENT_TYPE_FLUSH_AND_INV_DB_DATA_TS) | EVENT_INDEX(5));
+         }
+         if (flush_db_meta) {
+            terakan_barrier_emit_event_write(
+               command_writer, EVENT_TYPE(EVENT_TYPE_FLUSH_AND_INV_DB_META) | EVENT_INDEX(0));
+         }
+      }
+   }
+
+   /* Comprehensive "flush everything" event; r600_hw_context.c:144-148 emits this after the
+    * CB/DB meta events on compute→graphics transitions to drain SMX export FIFOs and residual
+    * cache state that the per-slot TS events leave behind. Positioned before the CP DMA sync
+    * and SURFACE_SYNC — matches r600's ordering (events first, then SURFACE_SYNC completes
+    * the drain in ME).
+    */
+   if (actions & TERAKAN_BARRIER_ACTION_CACHE_FLUSH_AND_INV) {
+      terakan_barrier_emit_event_write(
+         command_writer, EVENT_TYPE(EVENT_TYPE_CACHE_FLUSH_AND_INV_EVENT) | EVENT_INDEX(0));
    }
 
    /* Wait for CP DMA writes and reads to complete in ME. */

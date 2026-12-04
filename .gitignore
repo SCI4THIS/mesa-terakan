@@ -8,3 +8,4 @@
 .venv/
 *.mda.tar
 .claude
+/experiment

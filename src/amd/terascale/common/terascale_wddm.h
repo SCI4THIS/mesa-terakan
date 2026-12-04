@@ -354,6 +354,12 @@ terascale_wddm_create_context_private_data_clear(
 #define TERASCALE_WDDM_PATCH_IDS_SET_BASE_LO TERASCALE_WDDM_PATCH_IDS_40_BIT_LO(0x3E)
 #define TERASCALE_WDDM_PATCH_IDS_SET_BASE_HI TERASCALE_WDDM_PATCH_IDS_40_BIT_HI(0x66)
 
+/* COPY_DW SRC_IS_MEM — placeholder slots like WAIT_REG_MEM (DRM Radeon uses one relocation and
+ * ignores the WDDM slot ID).
+ */
+#define TERASCALE_WDDM_PATCH_IDS_COPY_DW_SRC_LO TERASCALE_WDDM_PATCH_IDS_40_BIT_LO(0x41)
+#define TERASCALE_WDDM_PATCH_IDS_COPY_DW_SRC_HI TERASCALE_WDDM_PATCH_IDS_40_BIT_HI(0x69)
+
 #ifdef __cplusplus
 }
 #endif

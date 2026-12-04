@@ -114,6 +114,6 @@ SfnTrace::~SfnTrace()
    sfn_log << m_flag << std::string( 2 * m_indention--, ' ') << "END:   " << m_msg << "\n";
 }
 
-int SfnTrace::m_indention = 0;
+thread_local int SfnTrace::m_indention = 0;
 
 } // namespace r600

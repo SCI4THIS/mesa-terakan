@@ -40,6 +40,8 @@ libterakan_files = files(
   'meta/terakan_meta.h',
   'meta/terakan_meta_2d.c',
   'meta/terakan_meta_clear_attachments.c',
+  'meta/terakan_meta_compute_multiview_indirect.c',
+  'meta/terakan_meta_compute_multiview_indirect.h',
   'meta/terakan_meta_compute_query_copy.c',
   'meta/terakan_meta_compute_query_copy.h',
   'meta/terakan_meta_copy_buffer_image.c',
@@ -49,6 +51,7 @@ libterakan_files = files(
   'nir/terakan_nir_buffer.c',
   'nir/terakan_nir_compact_fragment_data_locations.c',
   'nir/terakan_nir_lower_bindings.c',
+  'nir/terakan_nir_lower_multiview.c',
   'nir/terakan_nir_lower_unnormalized_coordinates.c',
   'terakan_barrier.c',
   'terakan_bo.c',
@@ -71,6 +74,7 @@ libterakan_files = files(
   'terakan_device_memory.h',
   'terakan_draw.c',
   'terakan_draw.h',
+  'terakan_event.c',
   'terakan_format.c',
   'terakan_format.h',
   'terakan_hw_state.c',
@@ -217,7 +221,7 @@ endif
 
 icd_command = [
   prog_python, '@INPUT0@',
-  '--api-version', '1.0',
+  '--api-version', '1.1',
   '--xml', '@INPUT1@',
   '--icd-lib-path', icd_lib_path,
   '--icd-filename', icd_file_name,
@@ -244,7 +248,7 @@ _dev_icd = custom_target(
   output : _dev_icdname,
   command : [
     prog_python, '@INPUT0@',
-    '--api-version', '1.0',
+    '--api-version', '1.1',
     '--xml', '@INPUT1@',
     '--icd-lib-path', meson.current_build_dir(),
     '--icd-filename', icd_file_name,

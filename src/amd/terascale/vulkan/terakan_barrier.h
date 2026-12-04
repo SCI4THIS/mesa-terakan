@@ -44,6 +44,7 @@ enum terakan_barrier_action_flags {
    TERAKAN_BARRIER_ACTION_INDEX_INV_TC,
    TERAKAN_BARRIER_ACTION_INDEX_INV_VC,
    TERAKAN_BARRIER_ACTION_INDEX_INV_SH,
+   TERAKAN_BARRIER_ACTION_INDEX_CACHE_FLUSH_AND_INV,
 
    /* Sufficient for CB MSAA resolves without flushing meta. */
    TERAKAN_BARRIER_ACTION_FLUSH_INV_CB_RTV_DATA =
@@ -69,6 +70,19 @@ enum terakan_barrier_action_flags {
    TERAKAN_BARRIER_ACTION_INV_TC = BITFIELD_BIT(TERAKAN_BARRIER_ACTION_INDEX_INV_TC),
    TERAKAN_BARRIER_ACTION_INV_VC = BITFIELD_BIT(TERAKAN_BARRIER_ACTION_INDEX_INV_VC),
    TERAKAN_BARRIER_ACTION_INV_SH = BITFIELD_BIT(TERAKAN_BARRIER_ACTION_INDEX_INV_SH),
+   /* Emits EVENT_WRITE CACHE_FLUSH_AND_INV_EVENT (0x16) after any CB/DB TS events and before
+    * the closing SURFACE_SYNC. Mirrors r600_hw_context.c:144-148: r600 pairs this with
+    * FLUSH_AND_INV_CB_META / FLUSH_AND_INV_DB_META when draining a compute dispatch into the
+    * subsequent graphics draws. Compute dispatches on Evergreen write their MEM_RAT exports
+    * through CB's SMX path; the per-slot CB_DATA_TS flush retires RAT tile data to memory,
+    * but SMX export FIFOs and the generic cache state aren't fully drained without this
+    * "nuke everything" event. The symptom on HD 6620G (Sumo) was ring 0 stalling on
+    * dEQP-VK.multiview.draw_indirect.no_queries.15 (viewMask=15, popcount=4) after the
+    * compute patcher dispatch, when the next graphics IB's DRAW_INDIRECT consumed the
+    * scratch indirect buffer.
+    */
+   TERAKAN_BARRIER_ACTION_CACHE_FLUSH_AND_INV =
+      BITFIELD_BIT(TERAKAN_BARRIER_ACTION_INDEX_CACHE_FLUSH_AND_INV),
 };
 
 struct terakan_gfx_command_writer;
