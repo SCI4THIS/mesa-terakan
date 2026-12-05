@@ -140,30 +140,19 @@ terakan_barrier_get_src_actions(struct terakan_gfx_command_writer const * const 
             actions |= command_writer->post_depth_stencil_image_copy_write_barrier_actions;
          }
       }
-      /* CmdClearColorImage and CmdClearDepthStencilImage write through the CB / DB respectively
-       * (meta clear draws), so they populate the same per-image accumulators as CmdCopyImage2.
-       * Reuse those accumulators here under CLEAR_BIT. The naming is now slightly misleading (the
-       * fields were introduced when only copy commands populated them) but the HW action sets are
-       * identical, so a rename would be pure churn.
-       *
-       * Resolve / blit barrier actions are intentionally omitted: vkCmdResolveImage2 and
-       * vkCmdBlitImage2 are still crash-safe no-op stubs (see meta/terakan_meta_copy_image.c). A
-       * no-op produces no memory write, so their post-write barrier contribution is identically
-       * zero. When a real implementation of either lands it must plumb the matching post-write
-       * action here too.
+      /* CmdClearColorImage, CmdClearDepthStencilImage, CmdBlitImage2 and CmdResolveImage2 all write
+       * through the CB / DB (meta draws), so they populate the same per-image accumulators as
+       * CmdCopyImage2. Reuse those accumulators here under the matching stage bits. The naming is
+       * now slightly misleading (the fields were introduced when only copy commands populated them)
+       * but the HW action sets are identical, so a rename would be pure churn.
        */
-      if (src_stages & VK_PIPELINE_STAGE_2_CLEAR_BIT) {
+      if (src_stages & (VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT |
+                        VK_PIPELINE_STAGE_2_RESOLVE_BIT)) {
          if (for_color_image) {
             actions |= command_writer->post_color_image_copy_write_barrier_actions;
          }
          if (for_depth_stencil_image) {
             actions |= command_writer->post_depth_stencil_image_copy_write_barrier_actions;
-         }
-      }
-      if (src_stages & VK_PIPELINE_STAGE_2_BLIT_BIT) {
-         if (for_color_image) {
-            actions |= TERAKAN_BARRIER_ACTION_FLUSH_INV_CB_RTV_DATA |
-                       TERAKAN_BARRIER_ACTION_FLUSH_INV_CB_RTV_META;
          }
       }
    }

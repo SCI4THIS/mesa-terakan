@@ -1257,16 +1257,16 @@ terakan_CmdBlitImage2(VkCommandBuffer const commandBuffer,
       ? TERAKAN_META_SHADER_BLIT_IMAGE_LINEAR_PS
       : TERAKAN_META_SHADER_BLIT_IMAGE_NEAREST_PS;
 
-   if (src_image->vk.image_type == VK_IMAGE_TYPE_3D ||
-       dst_image->vk.image_type == VK_IMAGE_TYPE_3D) {
-      return;
-   }
    if (src_image->vk.samples != 1 || dst_image->vk.samples != 1) {
       return;
    }
    if (terakan_format_is_expand_3x(src_image->surface.aspects[0].bytes_per_block)) {
       return;
    }
+
+   bool const src_is_3d = src_image->vk.image_type == VK_IMAGE_TYPE_3D;
+   bool const dst_is_3d = dst_image->vk.image_type == VK_IMAGE_TYPE_3D;
+   bool const is_3d = src_is_3d || dst_is_3d;
 
    struct terakan_image_descriptor_create_info src_descriptor_create_info = {
       .image = src_image,
@@ -1317,6 +1317,10 @@ terakan_CmdBlitImage2(VkCommandBuffer const commandBuffer,
       int32_t const dst_y0 = region->dstOffsets[0].y;
       int32_t const dst_x1 = region->dstOffsets[1].x;
       int32_t const dst_y1 = region->dstOffsets[1].y;
+      int32_t const src_z0 = region->srcOffsets[0].z;
+      int32_t const src_z1 = region->srcOffsets[1].z;
+      int32_t const dst_z0 = region->dstOffsets[0].z;
+      int32_t const dst_z1 = region->dstOffsets[1].z;
 
       /* Reject degenerate (zero-extent) regions. Mirror blits (negative extent on either axis)
        * are supported: the dst rect is normalized to positive-extent for rasterization, while
@@ -1325,6 +1329,9 @@ terakan_CmdBlitImage2(VkCommandBuffer const commandBuffer,
        */
       if (src_x0 == src_x1 || src_y0 == src_y1 ||
           dst_x0 == dst_x1 || dst_y0 == dst_y1) {
+         continue;
+      }
+      if (is_3d && (src_z0 == src_z1 || dst_z0 == dst_z1)) {
          continue;
       }
 
@@ -1376,6 +1383,27 @@ terakan_CmdBlitImage2(VkCommandBuffer const commandBuffer,
       dst_descriptor_create_info.base_mip_level = region->dstSubresource.mipLevel;
       uint32_t const dst_base_layer = region->dstSubresource.baseArrayLayer;
 
+      /* 3D blits iterate one dst z-slice at a time. srcOffsets/dstOffsets.z define the volume;
+       * for each dst z there is a scaled src z. HW picks only one 3D slice per CB render, so
+       * no multi-slice batching is possible — we also re-create the src descriptor each iter
+       * because the src z-slice is not linearly related to the dst z-slice when scale_z != 1.
+       *
+       * Z is NEAREST-filtered even for VK_FILTER_LINEAR; trilinear would require per-slice
+       * blending which the existing bilinear PS does not perform. Tests that depend on
+       * trilinear Z interpolation (3D with distinct src/dst depths and LINEAR filter) are a
+       * known conformance gap.
+       */
+      int32_t const dst_z_lo = is_3d ? MIN2(dst_z0, dst_z1) : 0;
+      int32_t const dst_z_hi = is_3d ? MAX2(dst_z0, dst_z1) : 1;
+      float const scale_z = is_3d
+                               ? (float)(src_z1 - src_z0) / (float)(dst_z1 - dst_z0)
+                               : 0.0f;
+      float const offset_z = is_3d
+                                ? (float)src_z0 - (float)dst_z0 * scale_z + 0.5f * scale_z
+                                : 0.0f;
+      uint32_t const src_depth_mip =
+         src_is_3d ? u_minify(src_image->vk.extent.depth, region->srcSubresource.mipLevel) : 1;
+
       unsigned dst_aspect_mask_remaining = (unsigned)region->dstSubresource.aspectMask;
       u_foreach_bit (src_aspect_index, region->srcSubresource.aspectMask) {
          src_descriptor_create_info.image_aspect_index = terakan_format_aspect_index(
@@ -1388,6 +1416,55 @@ terakan_CmdBlitImage2(VkCommandBuffer const commandBuffer,
             src_image->format_info.aspect_formats[src_descriptor_create_info.image_aspect_index];
          dst_descriptor_create_info.view_format =
             dst_image->format_info.aspect_formats[dst_descriptor_create_info.image_aspect_index];
+
+         if (is_3d) {
+            src_descriptor_create_info.layer_count = 1;
+            dst_descriptor_create_info.layer_count = 1;
+
+            for (int32_t z_actual = dst_z_lo; z_actual < dst_z_hi; ++z_actual) {
+               if (src_is_3d) {
+                  float const src_z_center = (float)z_actual * scale_z + offset_z;
+                  int32_t src_z_slice = (int32_t)floorf(src_z_center);
+                  if (src_z_slice < 0)
+                     src_z_slice = 0;
+                  if ((uint32_t)src_z_slice >= src_depth_mip)
+                     src_z_slice = (int32_t)src_depth_mip - 1;
+                  src_descriptor_create_info.base_array_layer = (uint32_t)src_z_slice;
+               } else {
+                  src_descriptor_create_info.base_array_layer =
+                     region->srcSubresource.baseArrayLayer;
+               }
+               dst_descriptor_create_info.base_array_layer =
+                  dst_is_3d ? (uint32_t)z_actual : dst_base_layer;
+
+               uint32_t src_resource[8];
+               VkComponentMapping const identity_component_mapping = {};
+               if (unlikely(!terakan_image_create_resource_descriptor(
+                      &src_descriptor_create_info, &identity_component_mapping, src_resource))) {
+                  assert(!"Invalid source image view create info");
+                  return;
+               }
+               terakan_hw_state_draw_set_sq_resource_fs(
+                  &command_writer->hw_state_draw,
+                  TERAKAN_RESOURCE_RANGE_SHADER_CONSTANT_ARRAYS_OR_META, src_image->bo,
+                  src_resource);
+
+               struct terakan_color_descriptor dst_color;
+               struct terakan_color_meta_descriptor dst_color_meta;
+               (void)terakan_image_create_color_descriptor(&dst_descriptor_create_info,
+                                                           &dst_color, &dst_color_meta);
+               terakan_color_descriptor_image_view_to_color_attachment(&dst_color);
+               terakan_hw_state_draw_set_cb_color(&command_writer->hw_state_draw, 0,
+                                                  dst_image->bo, &dst_color, &dst_color_meta,
+                                                  false);
+               terakan_meta_set_db_shader_control_with_rtv(
+                  command_writer, terakan_meta_blit_image_nearest_ps.stage.ps.db_shader_control,
+                  dst_color.info);
+
+               terakan_meta_emit_rect_3_vertices_draw(command_writer, &rect, 1);
+            }
+            continue;
+         }
 
          dst_descriptor_create_info.base_array_layer = dst_base_layer;
          dst_descriptor_create_info.layer_count = src_descriptor_create_info.layer_count;
@@ -1767,11 +1844,12 @@ terakan_CmdResolveImage2(VkCommandBuffer const commandBuffer,
    terakan_meta_set_vs(command_writer, TERAKAN_META_SHADER_POSITION_AND_LAYER_FROM_INDEX_VS);
    terakan_meta_set_ps(command_writer, TERAKAN_META_SHADER_EMPTY_OPAQUE_PS, false);
 
-   /* target_mask: 4-bit RGBA nibble per CB slot; 0xFF enables RGBA on slots 0 and 1.
-    * disable_blend_for_targets: 0b11 disables blend for both CB slots (blend must not touch the
-    * CB_RESOLVE path).
+   /* target_mask: 4-bit RGBA nibble per CB slot. CB_RESOLVE reads samples from CB[0] and writes
+    * the resolved pixel to CB[1]; r600 (evergreen_create_resolve_blend) uses `0x0F` (slot 0 only)
+    * because the MODE field itself drives the slot-1 write — enabling slot 1 via target_mask
+    * would route the PS output to CB[1] as a normal CB_NORMAL write, overwriting the resolve.
     */
-   terakan_meta_begin_cb(command_writer, V_028808_CB_RESOLVE, 0xFF, 0b11);
+   terakan_meta_begin_cb(command_writer, V_028808_CB_RESOLVE, 0x0F, 0b11);
 
    struct terakan_image_descriptor_create_info src_descriptor_create_info = {
       .image = src_image,
