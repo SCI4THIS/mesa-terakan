@@ -86,7 +86,7 @@ terakan_shader_impl_compile(terakan_shader_impl * const shader, terakan_device *
       chip_family_info.chip_family, binding_layout);
    if (unscheduled_sfn_shader == nullptr) {
       r600::release_pool();
-      return vk_errorf(device, VK_ERROR_UNKNOWN, "Failed to translate the shader from NIR");
+      return vk_errorf(device, VK_ERROR_OUT_OF_HOST_MEMORY, "Failed to translate the shader from NIR");
    }
 
    r600_finalize_and_optimize_shader(unscheduled_sfn_shader);
@@ -96,7 +96,7 @@ terakan_shader_impl_compile(terakan_shader_impl * const shader, terakan_device *
    }
    if (sfn_shader == nullptr) {
       r600::release_pool();
-      return vk_errorf(device, VK_ERROR_UNKNOWN, "Failed to schedule the shader");
+      return vk_errorf(device, VK_ERROR_OUT_OF_HOST_MEMORY, "Failed to schedule the shader");
    }
 
    sfn_shader->get_shader_info(&shader->shader);
@@ -128,7 +128,7 @@ terakan_shader_impl_compile(terakan_shader_impl * const shader, terakan_device *
          std::free(shader->shader.arrays);
       }
 
-      return vk_errorf(device, VK_ERROR_UNKNOWN, "Failed to lower the shader to assembly");
+      return vk_errorf(device, VK_ERROR_OUT_OF_HOST_MEMORY, "Failed to lower the shader to assembly");
    }
 
    delete sfn_shader;
@@ -140,7 +140,7 @@ terakan_shader_impl_compile(terakan_shader_impl * const shader, terakan_device *
       if (shader->shader.arrays != nullptr) {
          std::free(shader->shader.arrays);
       }
-      return vk_errorf(device, VK_ERROR_UNKNOWN, "Failed to build the shader bytecode");
+      return vk_errorf(device, VK_ERROR_OUT_OF_HOST_MEMORY, "Failed to build the shader bytecode");
    }
 
    /* TERAKAN_DEBUG_DUMP_SHADER_ASM: dump the built bytecode disassembly to stderr for shaders
