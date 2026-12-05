@@ -331,6 +331,17 @@ terakan_queue_submit(struct vk_queue * const queue_base, struct vk_queue_submit 
             terakan_debug_dump_scratch_probe(probe, "post-compute-ib");
          }
       }
+
+      /* Apply the host-visible VkEvent state transitions recorded by this cmdbuf's
+       * CmdSetEvent2 / CmdResetEvent2 calls. See terakan_command_buffer.h /
+       * terakan_event.c for the ordering rationale.
+       */
+      for (uint32_t event_op_index = 0; event_op_index < command_buffer->pending_event_op_count;
+           ++event_op_index) {
+         struct terakan_pending_event_op const * const op =
+            &command_buffer->pending_event_ops[event_op_index];
+         terakan_event_apply_status(op->event, op->set);
+      }
    }
 
    /* If there are semaphores to signal from this submission, signal the fence BO to await the

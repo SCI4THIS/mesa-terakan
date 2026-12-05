@@ -193,6 +193,20 @@ struct terakan_command_buffer_indirect_buffer {
 
 struct terakan_gfx_command_writer;
 
+/* Pending host-side VkEvent state transition recorded by vkCmdSetEvent2 /
+ * vkCmdResetEvent2. Applied in order by terakan_queue_submit() after each
+ * command buffer's indirect buffers have been issued to the winsys — terakan's
+ * queue has no cross-queue semantics, so transitioning the event bits at that
+ * point is sufficient for any subsequent host observer (vkGetEventStatus) to
+ * see the correct value after vkQueueWaitIdle / a fence wait. The CmdSetEvent2
+ * stage mask is intentionally ignored: terakan serialises the whole submission
+ * on one queue and events are not observable mid-submission.
+ */
+struct terakan_pending_event_op {
+   struct terakan_event * event;
+   bool set;
+};
+
 struct terakan_command_buffer {
    struct vk_command_buffer vk;
 
@@ -205,7 +219,16 @@ struct terakan_command_buffer {
    union {
       struct terakan_gfx_command_writer * gfx;
    } command_writer;
+
+   struct terakan_pending_event_op * pending_event_ops;
+   uint32_t pending_event_op_count;
+   uint32_t pending_event_op_capacity;
 };
+
+VkResult terakan_command_buffer_record_event_op(struct terakan_command_buffer * command_buffer,
+                                                struct terakan_event * event, bool set);
+
+void terakan_event_apply_status(struct terakan_event * event, bool set);
 
 VK_DEFINE_HANDLE_CASTS(terakan_command_buffer, vk.base, VkCommandBuffer,
                        VK_OBJECT_TYPE_COMMAND_BUFFER)

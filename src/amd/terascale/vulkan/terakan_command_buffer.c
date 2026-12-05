@@ -477,6 +477,31 @@ terakan_command_buffer_release_resources(struct terakan_command_buffer * const c
 
    list_splice(&command_buffer->push_buffers, &command_pool->push_buffers_free);
    list_inithead(&command_buffer->push_buffers);
+
+   command_buffer->pending_event_op_count = 0;
+}
+
+VkResult
+terakan_command_buffer_record_event_op(struct terakan_command_buffer * const command_buffer,
+                                       struct terakan_event * const event, bool const set)
+{
+   if (command_buffer->pending_event_op_count == command_buffer->pending_event_op_capacity) {
+      uint32_t const new_capacity =
+         command_buffer->pending_event_op_capacity ? command_buffer->pending_event_op_capacity * 2u
+                                                   : 4u;
+      struct terakan_pending_event_op * const new_ops = vk_realloc(
+         &command_buffer->vk.pool->alloc, command_buffer->pending_event_ops,
+         sizeof(struct terakan_pending_event_op) * new_capacity,
+         alignof(struct terakan_pending_event_op), VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (new_ops == NULL) {
+         return vk_command_buffer_set_error(&command_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+      command_buffer->pending_event_ops = new_ops;
+      command_buffer->pending_event_op_capacity = new_capacity;
+   }
+   command_buffer->pending_event_ops[command_buffer->pending_event_op_count++] =
+      (struct terakan_pending_event_op){.event = event, .set = set};
+   return VK_SUCCESS;
 }
 
 static void
@@ -499,6 +524,8 @@ terakan_command_buffer_destroy(struct vk_command_buffer * const command_buffer_b
 
    terakan_command_buffer_release_resources(command_buffer);
 
+   vk_free(&command_buffer->vk.pool->alloc, command_buffer->pending_event_ops);
+
    vk_command_buffer_finish(&command_buffer->vk);
 
    vk_free(&command_buffer->vk.pool->alloc, command_buffer);
@@ -518,8 +545,20 @@ terakan_command_buffer_create(struct vk_command_pool * const command_pool,
       return vk_error(command_pool->base.device, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
-   result =
-      vk_command_buffer_init(command_pool, &command_buffer->vk, &terakan_command_buffer_ops, 0);
+   /* Enable the vk_cmd_queue (linear allocator + per-command enqueue records) so that the generic
+    * vk_cmd_enqueue_* trampolines can record Cmd* calls on secondary command buffers and the
+    * default vk_common_CmdExecuteCommands can replay them against the primary. Without this,
+    * vk_cmd_enqueue_unless_primary_* on a secondary dereferences an uninitialised
+    * cmd_queue.ctx linear allocator and segfaults (crash reproducer:
+    * dEQP-VK.api.command_buffers.inherited_occlusion_query_without_primary_query_imprecise).
+    */
+   result = vk_command_buffer_init_with_params(
+      &command_buffer->vk,
+      &(struct vk_command_buffer_init_params){
+         .pool = command_pool,
+         .ops = &terakan_command_buffer_ops,
+         .needs_cmd_queue = true,
+      });
    if (result != VK_SUCCESS) {
       vk_free(&command_pool->alloc, command_buffer);
       return result;
@@ -531,6 +570,10 @@ terakan_command_buffer_create(struct vk_command_pool * const command_pool,
    list_inithead(&command_buffer->indirect_buffers);
 
    command_buffer->command_writer.gfx = NULL;
+
+   command_buffer->pending_event_ops = NULL;
+   command_buffer->pending_event_op_count = 0;
+   command_buffer->pending_event_op_capacity = 0;
 
    *command_buffer_out = &command_buffer->vk;
    return VK_SUCCESS;

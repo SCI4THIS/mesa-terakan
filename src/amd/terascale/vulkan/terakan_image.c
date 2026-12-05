@@ -948,6 +948,20 @@ terakan_GetImageSubresourceLayout(UNUSED VkDevice const device, VkImage const im
    pLayout->depthPitch = slice_size;
 }
 
+/* Terakan supports no sparse image features (sparseResidency* default to VK_FALSE), so every image
+ * reports zero sparse memory requirements. Stubs are required for `vkGetDeviceProcAddr` conformance
+ * (version_check.entry_points) and for callers that query unconditionally.
+ */
+VKAPI_ATTR void VKAPI_CALL
+terakan_GetImageSparseMemoryRequirements2(
+   UNUSED VkDevice const deviceHandle,
+   UNUSED VkImageSparseMemoryRequirementsInfo2 const * const pInfo,
+   uint32_t * const pSparseMemoryRequirementCount,
+   UNUSED VkSparseImageMemoryRequirements2 * const pSparseMemoryRequirements)
+{
+   *pSparseMemoryRequirementCount = 0;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 terakan_BindImageMemory2(UNUSED VkDevice const device, uint32_t const bindInfoCount,
                          VkBindImageMemoryInfo const * const pBindInfos)

@@ -149,6 +149,21 @@ terakan_MapMemory2KHR(VkDevice const deviceHandle, VkMemoryMapInfoKHR const * co
    return VK_SUCCESS;
 }
 
+/* Reports the amount of actually-committed backing for VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT
+ * allocations. Terakan exposes no lazily-allocated memory type, so all allocations are fully
+ * committed and this always returns the allocation size — the entrypoint is nevertheless required
+ * by vkGetDeviceProcAddr conformance (version_check.entry_points).
+ */
+VKAPI_ATTR void VKAPI_CALL
+terakan_GetDeviceMemoryCommitment(UNUSED VkDevice const deviceHandle,
+                                  VkDeviceMemory const memoryHandle,
+                                  VkDeviceSize * const pCommittedMemoryInBytes)
+{
+   struct terakan_device_memory const * const memory =
+      terakan_device_memory_from_handle(memoryHandle);
+   *pCommittedMemoryInBytes = memory->vk.size;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 terakan_FreeMemory(VkDevice const deviceHandle, VkDeviceMemory const deviceMemory,
                    VkAllocationCallbacks const * const pAllocator)

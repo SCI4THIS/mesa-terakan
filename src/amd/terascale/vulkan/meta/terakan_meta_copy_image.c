@@ -824,15 +824,17 @@ static uint32_t const terakan_meta_blit_image_linear_ps_r8xx[] = {
    0,
    0,
 
-   /* TEX clause — SAMPLE at R1.xy with unnormalized coords, sampler 0. */
-   S_SQ_TEX_WORD0_TEX_INST(SQ_TEX_INST_SAMPLE) |
+   /* TEX clause — SAMPLE_LZ at R1.xy with unnormalized coords, sampler 0.
+    * SAMPLE_LZ (0x13) forces LOD=0 so the HW does not compute LOD from pixel-quad
+    * derivatives, which can yield wrong LOD under unnormalized coords.
+    * COORD_TYPE_* = 0 means UNNORMALIZED on R8xx (counter-intuitively — r600 SFN sets the bit
+    * based on `!has_tex_flag(x_unnormalized)`, so bit=1 is NORMALIZED). */
+   S_SQ_TEX_WORD0_TEX_INST(0x13) |
       S_SQ_TEX_WORD0_RESOURCE_ID(TERAKAN_RESOURCE_RANGE_SHADER_CONSTANT_ARRAYS_OR_META) |
       S_SQ_TEX_WORD0_SRC_GPR(1),
    S_SQ_TEX_WORD1_DST_GPR(0) | S_SQ_TEX_WORD1_DST_SEL_X(TERASCALE_SWIZZLE_X) |
       S_SQ_TEX_WORD1_DST_SEL_Y(TERASCALE_SWIZZLE_Y) |
-      S_SQ_TEX_WORD1_DST_SEL_Z(TERASCALE_SWIZZLE_Z) | S_SQ_TEX_WORD1_DST_SEL_W(TERASCALE_SWIZZLE_W) |
-      S_SQ_TEX_WORD1_COORD_TYPE_X(1) | S_SQ_TEX_WORD1_COORD_TYPE_Y(1) |
-      S_SQ_TEX_WORD1_COORD_TYPE_Z(1) | S_SQ_TEX_WORD1_COORD_TYPE_W(1),
+      S_SQ_TEX_WORD1_DST_SEL_Z(TERASCALE_SWIZZLE_Z) | S_SQ_TEX_WORD1_DST_SEL_W(TERASCALE_SWIZZLE_W),
    S_SQ_TEX_WORD2_SAMPLER_ID(0) |
       S_SQ_TEX_WORD2_SRC_SEL_X(TERASCALE_SWIZZLE_X) | S_SQ_TEX_WORD2_SRC_SEL_Y(TERASCALE_SWIZZLE_Y) |
       S_SQ_TEX_WORD2_SRC_SEL_Z(TERASCALE_SWIZZLE_Z) | S_SQ_TEX_WORD2_SRC_SEL_W(TERASCALE_SWIZZLE_0),
@@ -895,15 +897,14 @@ static uint32_t const terakan_meta_blit_image_linear_ps_r9xx[] = {
 
    /* ALU ends at dword 19; TEX starts at dword 20, aligned. */
 
-   /* TEX clause. */
-   S_SQ_TEX_WORD0_TEX_INST(SQ_TEX_INST_SAMPLE) |
+   /* TEX clause — SAMPLE_LZ (0x13) with unnormalized coords; LOD forced to 0.
+    * COORD_TYPE_* = 0 means UNNORMALIZED (see r8xx variant above). */
+   S_SQ_TEX_WORD0_TEX_INST(0x13) |
       S_SQ_TEX_WORD0_RESOURCE_ID(TERAKAN_RESOURCE_RANGE_SHADER_CONSTANT_ARRAYS_OR_META) |
       S_SQ_TEX_WORD0_SRC_GPR(1),
    S_SQ_TEX_WORD1_DST_GPR(0) | S_SQ_TEX_WORD1_DST_SEL_X(TERASCALE_SWIZZLE_X) |
       S_SQ_TEX_WORD1_DST_SEL_Y(TERASCALE_SWIZZLE_Y) |
-      S_SQ_TEX_WORD1_DST_SEL_Z(TERASCALE_SWIZZLE_Z) | S_SQ_TEX_WORD1_DST_SEL_W(TERASCALE_SWIZZLE_W) |
-      S_SQ_TEX_WORD1_COORD_TYPE_X(1) | S_SQ_TEX_WORD1_COORD_TYPE_Y(1) |
-      S_SQ_TEX_WORD1_COORD_TYPE_Z(1) | S_SQ_TEX_WORD1_COORD_TYPE_W(1),
+      S_SQ_TEX_WORD1_DST_SEL_Z(TERASCALE_SWIZZLE_Z) | S_SQ_TEX_WORD1_DST_SEL_W(TERASCALE_SWIZZLE_W),
    S_SQ_TEX_WORD2_SAMPLER_ID(0) |
       S_SQ_TEX_WORD2_SRC_SEL_X(TERASCALE_SWIZZLE_X) | S_SQ_TEX_WORD2_SRC_SEL_Y(TERASCALE_SWIZZLE_Y) |
       S_SQ_TEX_WORD2_SRC_SEL_Z(TERASCALE_SWIZZLE_Z) | S_SQ_TEX_WORD2_SRC_SEL_W(TERASCALE_SWIZZLE_0),
@@ -1263,9 +1264,6 @@ terakan_CmdBlitImage2(VkCommandBuffer const commandBuffer,
    if (src_image->vk.samples != 1 || dst_image->vk.samples != 1) {
       return;
    }
-   if (src_image->vk.format != dst_image->vk.format) {
-      return;
-   }
    if (terakan_format_is_expand_3x(src_image->surface.aspects[0].bytes_per_block)) {
       return;
    }
@@ -1440,6 +1438,18 @@ terakan_CmdClearColorImage(VkCommandBuffer const commandBuffer, VkImage const im
       terakan_command_buffer_from_handle(commandBuffer)->command_writer.gfx;
 
    struct terakan_image const * const dst_image = terakan_image_from_handle(image);
+
+   /* The meta clear draws through the CB using the image's own format as a render target. Formats
+    * that are advertised with TRANSFER_DST but not COLOR_ATTACHMENT (e.g. a2b10g10r10_sscaled_pack32
+    * — SCALED number types can be sampled and transferred but have no CB_COLOR_INFO encoding) can
+    * still reach this entry point. There is no CB path for them, so skip the clear. This is a
+    * conformance gap — a compute shader fallback would be needed to clear such images — mirroring
+    * the existing CmdClearDepthStencilImage pattern below. Returning cleanly lets the rest of the
+    * command buffer continue instead of asserting in terakan_image_create_color_descriptor.
+    */
+   if (!dst_image->format_info.aspect_formats[0].supports_cb_color) {
+      return;
+   }
 
    command_writer->post_color_image_copy_write_barrier_actions |=
       TERAKAN_BARRIER_ACTION_FLUSH_INV_CB_RTV_DATA |

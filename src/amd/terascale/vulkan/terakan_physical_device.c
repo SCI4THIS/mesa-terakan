@@ -1151,6 +1151,30 @@ terakan_GetPhysicalDeviceQueueFamilyProperties2(
    assert(*pQueueFamilyPropertyCount <= ARRAY_SIZE(properties));
 }
 
+/* Terakan does not expose any sparse features (sparseBinding / sparseResidency* default to
+ * VK_FALSE), so no (format, type, samples, usage, tiling) tuple is sparse-capable. Per the Vulkan
+ * spec, these queries must then return zero properties — but the loader still dispatches the
+ * entrypoints, so stubs are required even when the feature is off.
+ */
+VKAPI_ATTR void VKAPI_CALL
+terakan_GetPhysicalDeviceSparseImageFormatProperties(
+   UNUSED VkPhysicalDevice const physicalDevice, UNUSED VkFormat const format,
+   UNUSED VkImageType const type, UNUSED VkSampleCountFlagBits const samples,
+   UNUSED VkImageUsageFlags const usage, UNUSED VkImageTiling const tiling,
+   uint32_t * const pPropertyCount, UNUSED VkSparseImageFormatProperties * const pProperties)
+{
+   *pPropertyCount = 0;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+terakan_GetPhysicalDeviceSparseImageFormatProperties2(
+   UNUSED VkPhysicalDevice const physicalDevice,
+   UNUSED VkPhysicalDeviceSparseImageFormatInfo2 const * const pFormatInfo,
+   uint32_t * const pPropertyCount, UNUSED VkSparseImageFormatProperties2 * const pProperties)
+{
+   *pPropertyCount = 0;
+}
+
 void
 terakan_physical_device_finish(struct terakan_physical_device * const device)
 {

@@ -22,14 +22,15 @@
  */
 
 /* Minimal VkEvent implementation. Host-side Set/Reset/GetStatus manipulate an atomic uint32_t.
- * CmdSetEvent2/CmdResetEvent2/CmdWaitEvents2 are no-ops: terakan executes command buffers
- * sequentially on a single queue (see terakan_queue.c) so in-queue events are naturally ordered,
- * and the driver does not expose multi-queue cross-signalling where Cmd-side events would carry
- * meaningful semantics. The host-side entrypoints remain correct for the alloc-callback /
- * object-management conformance paths that create and destroy events without ever recording Cmd*
- * event operations against them.
+ * CmdSetEvent2 / CmdResetEvent2 record pending (event, set/reset) ops on the command buffer;
+ * terakan_queue_submit() applies them in order after the cmdbuf's indirect buffers have been issued
+ * to the winsys. Terakan serialises the whole submission on one queue, so no observer can see the
+ * event bits between record time and the post-IB-submit apply. The CmdSetEvent2 stage mask is
+ * intentionally ignored (same reason). CmdWaitEvents2 remains a no-op because serialised execution
+ * on a single queue already provides the ordering it would enforce.
  */
 
+#include "terakan_command_buffer.h"
 #include "terakan_device.h"
 #include "terakan_entrypoints.h"
 
@@ -106,15 +107,29 @@ terakan_GetEventStatus(UNUSED VkDevice const deviceHandle, VkEvent const eventHa
 }
 
 VKAPI_ATTR void VKAPI_CALL
-terakan_CmdSetEvent2(UNUSED VkCommandBuffer const commandBuffer, UNUSED VkEvent const event,
+terakan_CmdSetEvent2(VkCommandBuffer const commandBuffer, VkEvent const eventHandle,
                      UNUSED VkDependencyInfo const * const pDependencyInfo)
 {
+   struct terakan_command_buffer * const command_buffer =
+      terakan_command_buffer_from_handle(commandBuffer);
+   struct terakan_event * const event = terakan_event_from_handle(eventHandle);
+   (void)terakan_command_buffer_record_event_op(command_buffer, event, true);
 }
 
 VKAPI_ATTR void VKAPI_CALL
-terakan_CmdResetEvent2(UNUSED VkCommandBuffer const commandBuffer, UNUSED VkEvent const event,
+terakan_CmdResetEvent2(VkCommandBuffer const commandBuffer, VkEvent const eventHandle,
                        UNUSED VkPipelineStageFlags2 const stageMask)
 {
+   struct terakan_command_buffer * const command_buffer =
+      terakan_command_buffer_from_handle(commandBuffer);
+   struct terakan_event * const event = terakan_event_from_handle(eventHandle);
+   (void)terakan_command_buffer_record_event_op(command_buffer, event, false);
+}
+
+void
+terakan_event_apply_status(struct terakan_event * const event, bool const set)
+{
+   p_atomic_set(&event->status, set ? 1u : 0u);
 }
 
 VKAPI_ATTR void VKAPI_CALL
